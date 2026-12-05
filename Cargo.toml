@@ -1,0 +1,35 @@
+[package]
+name = "avmm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+description = "Avellaneda-Stoikov research market maker for Hyperliquid perps: screener, backtest, dry-run grid"
+license = "MIT"
+
+# Pins follow the sibling Cartea-Jaimungal rust_live workspace, so both projects
+# resolve the same audited versions.
+[dependencies]
+anyhow = "=1.0.104"
+arrow-array = "=59.2.0"
+arrow-schema = "=59.2.0"
+chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
+clap = { version = "=4.6.6", features = ["derive"] }
+parquet = { version = "=59.2.0", default-features = false, features = ["arrow", "zstd"] }
+rayon = "=1.10.0"
+serde = { version = "=1.0.229", features = ["derive"] }
+# float_roundtrip: default serde_json float parsing can be 1 ulp off, which broke bit-exact
+# parity with Python fixtures (0.9999999999999999 parsed as 1.0).
+serde_json = { version = "=1.0.151", features = ["float_roundtrip", "raw_value"] }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = 3
+
+[profile.test]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true
+
+[lints.rust]
+unsafe_code = "forbid"

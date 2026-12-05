@@ -1,0 +1,45 @@
+# One-off research and build jobs. NOT listed in folder_list.txt: start_all.bat never
+# starts these, and the fleet CPU policy does not apply to them (they are short and
+# deliberately use many cores). The continuous dry-run grid lives in docker-compose.yml.
+#
+#   docker compose -f compose.research.yml run --rm dev test --release
+#   docker compose -f compose.research.yml run --rm dev run --release -- <avmm args>
+#   docker compose -f compose.research.yml run --rm golden /golden/gen_rules.py
+x-logging: &logging
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "3"}
+
+services:
+  dev:
+    image: rust:1.92-bookworm
+    <<: *logging
+    working_dir: /src
+    entrypoint: ["cargo"]
+    environment:
+      CARGO_TARGET_DIR: /target
+      AVMM_HUB: /hub
+    volumes:
+      - .:/src
+      - avmm-target:/target
+      - avmm-cargo-registry:/usr/local/cargo/registry
+      - ../HYPERLIQUID_DATA/data/hub:/hub:ro
+
+  # Golden fixtures come from the Python reference implementation, run in its own image.
+  golden:
+    image: ft-avellaneda_market_making_freqtrade:2025.10
+    <<: *logging
+    entrypoint: ["python"]
+    environment:
+      PYTHONPATH: /opt/hl-reader:/freqtrade/scripts
+      HL_DATA_LOC: /freqtrade/central-data
+      NUMBA_CACHE_DIR: /tmp/numba
+    volumes:
+      - ../AVELLANEDA_MARKET_MAKING_FREQTRADE/scripts:/freqtrade/scripts:ro
+      - ../HYPERLIQUID_DATA/data/hub:/freqtrade/central-data:ro
+      - ../HYPERLIQUID_DATA/hub:/opt/hl-reader:ro
+      - ./golden:/golden
+
+volumes:
+  avmm-target:
+  avmm-cargo-registry:

@@ -1,0 +1,5 @@
+//! Avellaneda–Stoikov research market maker for Hyperliquid perps.
+//!
+//! Modules follow the science: venue rules (`hl`), hub data (`data`), calibration
+//! (`calib`), the quote model (`model`) and the paper exchange (`sim`).
+pub mod hl;
