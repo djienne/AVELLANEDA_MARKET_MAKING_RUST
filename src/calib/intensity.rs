@@ -139,7 +139,7 @@ pub fn fit_maxima(depths: &[f64], tick: f64, seconds: f64) -> Result<(f64, f64)>
 }
 
 /// numpy `linspace(start, stop, points)`.
-fn linspace(start: f64, stop: f64, points: usize) -> Vec<f64> {
+pub fn linspace(start: f64, stop: f64, points: usize) -> Vec<f64> {
     let step = (stop - start) / (points - 1) as f64;
     let mut out: Vec<f64> = (0..points).map(|i| i as f64 * step + start).collect();
     out[points - 1] = stop;
