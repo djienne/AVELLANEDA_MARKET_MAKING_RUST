@@ -177,6 +177,9 @@ pub struct Account {
     cycle_uncertain: bool,
     force_gap_exit: bool,
     pub trial: Trial,
+    /// No new entries, and any position is closed: set from outside (e.g. no gamma today).
+    #[serde(default)]
+    pub paused: bool,
     rng: u64,
     /// Outputs, appended as they happen; the caller may drain them.
     pub fills: Vec<Fill>,
@@ -216,7 +219,7 @@ impl Account {
     pub fn new(cfg: Config) -> Self {
         Self { cfg, cash: 0.0, quantity: 0.0, fees: 0.0, funding_paid: 0.0, order: None, orders: 0, pending: Vec::new(),
                pending_cancel: false, first_fill: None, cycle_cash: 0.0, cycle_notional: 0.0, cooldown_ns: 0, closed_pending: false,
-               cycle_uncertain: false, force_gap_exit: false, trial: Trial::default(), rng: cfg.seed, fills: Vec::new(),
+               cycle_uncertain: false, force_gap_exit: false, trial: Trial::default(), paused: false, rng: cfg.seed, fills: Vec::new(),
                cycles: Vec::new(), errors: BTreeSet::new(), gap_events: 0, liquidation_pnl: None, peak_pnl: 0.0, max_drawdown: 0.0,
                placed: 0, cancelled: 0, rejected: 0 }
     }
@@ -350,7 +353,7 @@ impl Account {
         }
         let value = self.mark(at, m.received.as_ref(), m);
         let (params, accepted) = (self.params(m), m.calib[self.cfg.variant].1);
-        let eligible = accepted && params.is_some_and(|p| validate(p, &m.pair, at, true).is_ok()) && at >= m.uncertain_until_ns;
+        let eligible = accepted && !self.paused && params.is_some_and(|p| validate(p, &m.pair, at, true).is_ok()) && at >= m.uncertain_until_ns;
         self.trial.update(value.map(|v| 1000.0 + v), at, eligible, self.cfg.trial_days);
         if let Some(value) = value {
             self.observe(value);
@@ -526,5 +529,47 @@ pub fn run(market: &mut Market, accounts: &mut [Account], tape: &Tape) {
             account.handle(event, market, tape);
         }
         market.apply(event, tape);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hyperliquid funding: position x oracle price x hourly rate, paid by longs when the
+    /// rate is positive. 2 units at 100 USDC and +0.01 %/h cost 0.02 USDC.
+    #[test]
+    fn a_long_pays_positive_funding_on_the_oracle_price() {
+        let (market, tape) = (Market::new("X/USDC:USDC", 1), Tape::default());
+        let mut account = Account::new(Config::reference());
+        let funding = |rate| Event { at_ns: 0, kind: Kind::Funding { rate, mark: Some(100.0) } };
+        account.handle(&funding(1e-4), &market, &tape);
+        assert_eq!((account.cash, account.funding_paid), (0.0, 0.0), "flat accounts pay nothing");
+        account.quantity = 2.0;
+        account.handle(&funding(1e-4), &market, &tape);
+        assert!((account.cash + 0.02).abs() < 1e-15 && (account.funding_paid - 0.02).abs() < 1e-15);
+        account.handle(&funding(-1e-4), &market, &tape);
+        assert!(account.cash.abs() < 1e-15 && account.funding_paid.abs() < 1e-15, "a negative rate pays the long");
+    }
+
+    /// A resting bid at 99 behind 6 of a 10-unit level; the level then shows 5 with no print,
+    /// so 5 were cancelled. Pessimistic: all behind us (still 5 ahead, the whole level).
+    /// PowerProb(2): 36/(36+16) of them were ahead, leaving 6 - 0.6923 x 5 = 2.538.
+    #[test]
+    fn queue_models_split_a_cancellation_differently() {
+        let side = |px: f64, sz: f64| crate::data::hub::Side { n: 1, px: [px, 0.0, 0.0, 0.0, 0.0], sz: [sz, 0.0, 0.0, 0.0, 0.0] };
+        let book = Book { exchange_ms: Some(0), received_ns: 0, bids: side(99.0, 5.0), asks: side(101.0, 1.0) };
+        let ahead = |queue: Queue, start: Option<f64>| {
+            let mut account = Account::new(Config { queue, ..Config::reference() });
+            account.order = Some(Order { id: 1, buy: true, price: 99.0, remaining: 1.0, active: true, ahead: start, uncertain: false,
+                                         passive: true, level: 10.0, printed: 0.0 });
+            account.update_queue(&book);
+            account.order.unwrap().ahead.unwrap()
+        };
+        assert_eq!(ahead(Queue::RiskAverse, Some(6.0)), 5.0);
+        assert!((ahead(Queue::PowerProb(2.0), Some(6.0)) - (6.0 - 36.0 / 52.0 * 5.0)).abs() < 1e-12);
+        assert_eq!(ahead(Queue::FrontOfQueue, Some(0.0)), 0.0);
+        // Joining: behind the displayed size, except in the optimistic bound.
+        assert_eq!((ahead(Queue::RiskAverse, None), ahead(Queue::PowerProb(2.0), None), ahead(Queue::FrontOfQueue, None)), (5.0, 5.0, 0.0));
     }
 }

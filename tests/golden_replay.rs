@@ -6,10 +6,10 @@
 use std::sync::Arc;
 
 use avmm::calib::params::Params;
-use avmm::data::hub::Hub;
+use avmm::data::hub::{Book, Ctx, Funding, Hub, Trade};
 use avmm::model::quote::Policy;
-use avmm::sim::account::{run, Account, Config, Latency, Strategy};
-use avmm::sim::tape::{prepare, FundingSource, Market, Span};
+use avmm::sim::account::{run, Account, Config, Latency, Queue, Strategy};
+use avmm::sim::tape::{prepare, FundingSource, Market, Span, Tape};
 use avmm::time::{parse_iso, SECOND};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -80,22 +80,51 @@ fn close(got: f64, want: f64, tolerance: f64, what: &str) {
     assert!((got - want).abs() <= tolerance * want.abs().max(1.0), "{what}: got {got}, want {want}");
 }
 
-fn check(coin: &str) -> usize {
+struct Data {
+    fx: Fixture,
+    start: i64,
+    end: i64,
+    books: Vec<Book>,
+    trades: Vec<Trade>,
+    funding: Vec<Funding>,
+    contexts: Vec<Ctx>,
+    schedule: Vec<Option<Arc<Params>>>,
+    published: Vec<i64>,
+}
+
+fn load(coin: &str) -> Data {
     let text = std::fs::read_to_string(format!("golden/fixtures/replay_{coin}.json")).expect("run golden/gen_replay.py");
     let fx: Fixture = serde_json::from_str(&text).unwrap();
     let hub = Hub::new(vec![std::env::var("AVMM_HUB").expect("AVMM_HUB: path of the hub archive").into()]);
     let (start, end) = (parse_iso(&fx.start).unwrap(), parse_iso(&fx.end).unwrap());
     let (start_ms, end_ms) = (start / 1_000_000, end / 1_000_000);
-    let books = hub.books(&fx.coin, (start - 2 * SECOND) / 1_000_000, end_ms).unwrap();
-    let trades = hub.trades(&fx.coin, start_ms, end_ms).unwrap();
-    let funding = hub.funding(&fx.coin, start_ms, end_ms).unwrap();
-    let schedule: Vec<Option<Arc<Params>>> = fx.schedule.iter().cloned().map(params).collect();
-    let published: Vec<i64> = fx.published.iter().map(|t| parse_iso(t).unwrap()).collect();
-    let span = Span { start_ns: start, end_ns: end, seed: true, terminal: true, funding: FundingSource::Settled(&funding),
-                      previous_book_ns: None, reference: true };
-    let tape = prepare(&books, &trades, vec![schedule], &published, &span);
+    Data { start, end, books: hub.books(&fx.coin, (start - 2 * SECOND) / 1_000_000, end_ms).unwrap(),
+           trades: hub.trades(&fx.coin, start_ms, end_ms).unwrap(), funding: hub.funding(&fx.coin, start_ms, end_ms).unwrap(),
+           contexts: hub.contexts(&fx.coin, start_ms - 3_600_000, end_ms).unwrap(),
+           schedule: fx.schedule.iter().cloned().map(params).collect(),
+           published: fx.published.iter().map(|t| parse_iso(t).unwrap()).collect(), fx }
+}
+
+impl Data {
+    /// `reference`: the Python conventions with settled funding; otherwise the grid's.
+    fn tape(&self, reference: bool, context_funding: bool) -> Tape {
+        let funding = if context_funding { FundingSource::Context(&self.contexts) } else { FundingSource::Settled(&self.funding) };
+        let span = Span { start_ns: self.start, end_ns: self.end, seed: true, terminal: true, funding, previous_book_ns: None, reference };
+        prepare(&self.books, &self.trades, vec![self.schedule.clone()], &self.published, &span)
+    }
+
+    fn replay(&self, tape: &Tape, cfg: Config) -> Account {
+        let (mut market, mut accounts) = (Market::new(&format!("{}/USDC:USDC", self.fx.coin), 1), vec![Account::new(cfg)]);
+        run(&mut market, &mut accounts, tape);
+        accounts.remove(0)
+    }
+}
+
+fn check(coin: &str) -> usize {
+    let data = load(coin);
+    let tape = data.tape(true, false);
     let mut total = 0;
-    for cell in &fx.cells {
+    for cell in &data.fx.cells {
         let base = Policy::default();
         let strategy = match cell.name.as_str() {
             "default" => Strategy::Model(base),
@@ -105,10 +134,9 @@ fn check(coin: &str) -> usize {
             other => panic!("unknown cell {other}"),
         };
         let cfg = Config { strategy, latency: Latency::Fixed(cell.latency), post_only: cell.post_only, ..Config::reference() };
-        let (mut market, mut accounts) = (Market::new(&format!("{coin}/USDC:USDC"), 1), vec![Account::new(cfg)]);
         let started = std::time::Instant::now();
-        run(&mut market, &mut accounts, &tape);
-        let (got, want, label) = (&accounts[0], &cell.result, format!("{coin} {} {}s", cell.name, cell.latency));
+        let got = &data.replay(&tape, cfg);
+        let (want, label) = (&cell.result, format!("{coin} {} {}s", cell.name, cell.latency));
         println!("{label}: {} fills, {} round trips, net {:?}, errors {:?}, {:.0?}", got.fills.len(), got.cycles.len(), want.net_pnl, got.errors, started.elapsed());
         assert_eq!(got.fills.len(), want.fills.len(), "{label}: fills");
         for (i, (g, w)) in got.fills.iter().zip(&want.fills).enumerate() {
@@ -143,4 +171,100 @@ fn ledgers_match_python() {
     let fills = check("MNT") + check("PAXG");
     println!("{fills} fills match");
     assert!(fills >= 100, "parity over nearly empty ledgers proves little: {fills} fills");
+}
+
+/// Cash is the signed notional of the fills less fees and funding, and the account is never short.
+fn ledger_closes(account: &Account, label: &str) {
+    let (mut cash, mut quantity) = (-account.funding_paid, 0.0);
+    for fill in &account.fills {
+        cash += if fill.buy { -1.0 } else { 1.0 } * fill.quantity * fill.price - fill.fee;
+        quantity += if fill.buy { fill.quantity } else { -fill.quantity };
+        assert!(quantity > -1e-9, "{label}: short {quantity}");
+        assert!(quantity * fill.price <= 50.0 + 1e-9, "{label}: holds more than the stake");
+    }
+    close(account.cash, cash, 1e-9, label);
+    close(account.fees, account.fills.iter().map(|f| f.fee).sum(), 1e-9, label);
+}
+
+/// The grid's tape conventions (half-open spans, late rows at receipt) on the day whose
+/// reference ledger matches Python: what differs must come from late rows.
+#[test]
+fn grid_tape_reproduces_the_reference_ledger() {
+    let data = load("MNT");
+    let (reference, grid) = (data.tape(true, false), data.tape(false, false));
+    let mut newest = i64::MIN;
+    let mut ordered = data.books.clone();
+    ordered.sort_by_key(|b| b.received_ns);
+    let inversions = ordered.iter().filter(|b| { let old = b.exchange_ms.unwrap_or(0) < newest; newest = newest.max(b.exchange_ms.unwrap_or(0)); old }).count();
+    println!("MNT: {} events ({} in the reference), {} late rows, {} books received after a newer one", grid.events.len(), reference.events.len(), grid.late, inversions);
+    let no_markout = Strategy::Model(Policy { markout: false, ..Policy::default() });
+    for (name, strategy) in [("no_markout", no_markout), ("fixed", Strategy::FixedQuote)] {
+        let cfg = Config { strategy, ..Config::reference() };
+        let (want, got) = (data.replay(&reference, cfg), data.replay(&grid, cfg));
+        let same = want.fills.iter().zip(&got.fills).filter(|(a, b)| a == b).count();
+        println!("{name}: {} fills, reference {}, {} identical in order; cash {:.6} vs {:.6}", got.fills.len(), want.fills.len(), same, got.cash, want.cash);
+        ledger_closes(&got, name);
+        assert_eq!(got.fills.len(), want.fills.len(), "{name}");
+        // Late rows (received more than 2 s after the venue's time), books and prints.
+        let late: Vec<i64> = data.books.iter().map(|b| (b.exchange_ms.unwrap_or(0) * 1_000_000, b.received_ns))
+            .chain(data.trades.iter().map(|t| (t.exchange_ms * 1_000_000, t.received_ns)))
+            .filter(|(event, received)| received - event > 2 * SECOND).map(|(_, received)| received).collect();
+        for (a, b) in want.fills.iter().zip(&got.fills).filter(|(a, b)| a != b) {
+            let near = late.iter().filter(|at| (*at - b.time_ns).abs() < 60 * SECOND).count();
+            println!("  differs: reference {a:?}
+           grid      {b:?}
+           {near} late rows within a minute");
+            assert!(near > 0, "{name}: a difference with no late row nearby");
+        }
+    }
+}
+
+/// Each execution flag moves the ledger in the direction its definition implies.
+#[test]
+fn execution_flags_move_fills_the_expected_way() {
+    let data = load("MNT");
+    let tape = data.tape(false, true);
+    let base = Config { strategy: Strategy::Model(Policy { markout: false, ..Policy::default() }), trial_days: None, ..Config::reference() };
+    let replay = |data: &Data, tape: &Tape, name: &str, cfg: Config| {
+        let account = data.replay(tape, cfg);
+        let maker = account.fills.iter().filter(|f| f.maker).count();
+        println!("{} {name:22} fills {:3} maker {maker:3} trips {:3} net {:+.4} funding {:+.6} placed {} cancelled {} rejected {} errors {:?}", data.fx.coin,
+                 account.fills.len(), account.cycles.len(), account.cash, account.funding_paid, account.placed, account.cancelled, account.rejected, account.errors);
+        ledger_closes(&account, name);
+        (account, maker)
+    };
+    // PAXG trades at a one-tick spread behind long queues: the market where the queue model matters.
+    let paxg = load("PAXG");
+    let paxg_tape = paxg.tape(false, true);
+    for (data, tape) in [(&data, &tape), (&paxg, &paxg_tape)] {
+        let (_, pessimistic) = replay(data, tape, "risk-averse 1s", base);
+        let (_, central) = replay(data, tape, "power-prob(2)", Config { queue: Queue::PowerProb(2.0), ..base });
+        let (_, optimistic) = replay(data, tape, "front of queue", Config { queue: Queue::FrontOfQueue, ..base });
+        assert!(pessimistic <= central && central <= optimistic, "maker fills are ordered by queue model: {pessimistic} {central} {optimistic}");
+        assert!(pessimistic < optimistic, "the queue model must matter on a day with fills");
+    }
+    let run = |name: &str, cfg: Config| replay(&data, &tape, name, cfg);
+    let (reference, _) = run("risk-averse 1s", base);
+
+    let (same, _) = run("lognormal sigma 0", Config { latency: Latency::LogNormal { median: 1.0, sigma: 0.0 }, ..base });
+    assert_eq!(same.fills, reference.fills, "a lognormal latency without spread is the fixed latency");
+    let (jittered, _) = run("lognormal 0.95 s", Config { latency: Latency::LogNormal { median: 0.95, sigma: 0.25 }, seed: 7, ..base });
+    let (again, _) = run("lognormal 0.95 s again", Config { latency: Latency::LogNormal { median: 0.95, sigma: 0.25 }, seed: 7, ..base });
+    assert_eq!(jittered.fills, again.fills, "seeded latency draws repeat");
+
+    let (exits, _) = run("post-only exits", Config { post_only_exits: true, ..base });
+    assert!(exits.rejected >= reference.rejected);
+    let (kept, _) = run("keep unchanged quotes", Config { keep_unchanged: true, ..base });
+    assert!(kept.cancelled < reference.cancelled && kept.placed < reference.placed, "kept quotes are not cancelled and replaced");
+    let (taker, _) = run("all taker fees", Config { all_taker: true, ..base });
+    assert!(taker.fills.iter().all(|f| !f.maker) && taker.fees > reference.fees);
+
+    // The context's predicted rate just before the hour against what the venue then settled.
+    let mut worst: f64 = 0.0;
+    for settled in &data.funding {
+        let hour = settled.exchange_ms / 3_600_000 * 3_600_000 * 1_000_000;
+        let context = data.contexts.iter().filter(|c| c.received_ns < hour).max_by_key(|c| c.received_ns).unwrap();
+        worst = worst.max((context.funding.unwrap() - settled.rate).abs());
+    }
+    println!("{} settled hours: largest |context rate - settled rate| = {worst:.3e} per hour", data.funding.len());
 }

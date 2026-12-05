@@ -53,6 +53,9 @@ pub struct Tape {
     pub books: Vec<Book>,
     pub schedules: Vec<Schedule>,
     pub events: Vec<Event>,
+    /// Books and prints that took effect at their receipt (see `LATE`): a capture-quality
+    /// count, and the bound on what a different lateness rule could change.
+    pub late: usize,
 }
 
 /// Where hourly funding comes from.
@@ -147,6 +150,7 @@ pub fn prepare(books: &[Book], trades: &[Trade], schedules: Vec<Schedule>, publi
     for (event, received, available, _, book) in rows.into_iter().filter(|row| row.3) {
         let (at, seen) = (effective(event, received), available);
         let (physical, visible) = (at >= from && within(at.max(start)), seen >= from && within(seen.max(start)));
+        tape.late += usize::from(physical && at != event);
         if physical || visible {
             let index = tape.books.len() as u32;
             tape.books.push(*book);
@@ -163,7 +167,9 @@ pub fn prepare(books: &[Book], trades: &[Trade], schedules: Vec<Schedule>, publi
         push(print.received_ns, Kind::UncertainClock { until_ns: print.received_ns + UNCERTAIN });
     }
     for print in prints.iter().filter(|t| t.clock_valid) {
-        push(effective(print.event_ns, print.received_ns), Kind::Trade { buy: print.buy, px: print.px, sz: print.sz });
+        let at = effective(print.event_ns, print.received_ns);
+        tape.late += usize::from(at != print.event_ns && within(at));
+        push(at, Kind::Trade { buy: print.buy, px: print.px, sz: print.sz });
     }
     let mut order: Vec<usize> = (0..published_ns.len()).collect();
     order.sort_by_key(|i| published_ns[*i]);
@@ -203,17 +209,22 @@ pub fn prepare(books: &[Book], trades: &[Trade], schedules: Vec<Schedule>, publi
     keyed.sort_by_key(|(at, later, _)| (*at, *later)); // stable: insertion order breaks ties
     tape.events = keyed.into_iter().map(|(at_ns, _, kind)| Event { at_ns, kind }).collect();
     let seconds = |ns: i64| round_decimals(ns as f64 / 1e9, 6);
-    let mut previous = span.previous_book_ns;
-    for event in &mut tape.events {
-        if let Kind::Book { index, gap } = &mut event.kind {
-            *gap = previous.is_some_and(|before| if reference {
-                seconds(event.at_ns) - seconds(before) * 1000.0 / 1000.0 > 2.0
-            } else {
-                event.at_ns - before > MAX_AGE
-            });
-            previous = tape.books[*index as usize].exchange_ms.map(|ms| ms * 1_000_000);
+    let (mut previous, books) = (span.previous_book_ns, &tape.books);
+    tape.events.retain_mut(|event| {
+        let Kind::Book { index, gap } = &mut event.kind else { return true };
+        let exchange = books[*index as usize].exchange_ms.map(|ms| ms * 1_000_000);
+        // A late book never replaces a newer one already in force.
+        if !reference && previous.zip(exchange).is_some_and(|(before, now)| now < before) {
+            return false;
         }
-    }
+        *gap = previous.is_some_and(|before| if reference {
+            seconds(event.at_ns) - seconds(before) * 1000.0 / 1000.0 > 2.0
+        } else {
+            event.at_ns - before > MAX_AGE
+        });
+        previous = exchange;
+        true
+    });
     tape
 }
 
@@ -234,7 +245,7 @@ mod tests {
         let ms = 1_000_000;
         // On time, received in the next piece, late (takes effect at receipt), and clock-rejected.
         let books = [book(10_000, 10_100 * ms), book(29_900, 30_050 * ms), book(31_000, 40_000 * ms), book(50_000, 45_000 * ms),
-                     book(59_999, 60_001 * ms)];
+                     book(59_999, 60_001 * ms), book(30_500, 61_000 * ms)];
         let trades = [Trade { exchange_ms: 29_950, received_ns: 30_010 * ms, buy: true, px: 100.0, sz: 1.0, tid: 1 },
                       Trade { exchange_ms: 20_000, received_ns: 44_000 * ms, buy: false, px: 100.0, sz: 2.0, tid: 2 }];
         let span = |start: i64, end: i64, previous| Span { start_ns: start * SECOND, end_ns: end * SECOND, seed: false, terminal: false,
@@ -259,5 +270,21 @@ mod tests {
         assert!(whole.iter().any(|(at, kind)| *at == 44_000 * ms && kind.starts_with("Trade")));
         assert!(whole.iter().any(|(at, kind)| *at == 45_000 * ms && kind.starts_with("UncertainClock")));
         assert!(!whole.iter().any(|(_, kind)| kind.contains("Some(50000)")));
+        // A late book older than the one in force is seen (received) but never becomes the venue's book.
+        assert!(whole.contains(&(61_000 * ms, "received Some(30500)".into())));
+        assert!(!whole.iter().any(|(_, kind)| kind.starts_with("book Some(30500)")));
+    }
+
+    /// Funding as the venue charges it: the rate and oracle price of the last context
+    /// received before the hour; an hour without one is reported, never guessed.
+    #[test]
+    fn hourly_funding_comes_from_the_last_context_before_the_hour() {
+        let ctx = |received_ns: i64, funding: f64, oracle: f64| Ctx { received_ns, funding: Some(funding), mark: oracle, oracle: Some(oracle) };
+        let contexts = [ctx(HOUR - 30 * SECOND, 1e-5, 99.0), ctx(HOUR - SECOND, 2e-5, 100.0), ctx(HOUR, 9e-5, 101.0)];
+        let span = Span { start_ns: 0, end_ns: 3 * HOUR, seed: false, terminal: false, funding: FundingSource::Context(&contexts),
+                          previous_book_ns: None, reference: false };
+        let funding: Vec<(i64, Kind)> = prepare(&[], &[], vec![], &[], &span).events.iter()
+            .filter(|e| matches!(e.kind, Kind::Funding { .. } | Kind::MissingFunding)).map(|e| (e.at_ns, e.kind)).collect();
+        assert_eq!(funding, [(0, Kind::MissingFunding), (HOUR, Kind::Funding { rate: 2e-5, mark: Some(100.0) }), (2 * HOUR, Kind::MissingFunding)]);
     }
 }
