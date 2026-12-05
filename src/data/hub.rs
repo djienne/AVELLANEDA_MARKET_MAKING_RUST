@@ -18,7 +18,10 @@ use chrono::NaiveDate;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ProjectionMask;
 
+use serde::{Deserialize, Serialize};
+
 use crate::hl::messages::{AssetCtx, Frame, Funding as FundingMsg, L2Book, Level, Trade as TradeMsg};
+use crate::time::DAY;
 
 /// Levels kept per side. The fast feed (`l2_fast`) carries at most five.
 /// Ceiling: reading `l2_slow` (20 levels) needs a larger DEPTH or a second type.
@@ -85,6 +88,19 @@ pub struct Funding {
     pub exchange_ms: i64,
     pub received_ns: i64,
     pub rate: f64,
+}
+
+/// Market definition as the hub publishes it hourly: precision, base-tier fees, minimums.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Market {
+    pub symbol: String,
+    #[serde(with = "crate::time::iso")]
+    pub timestamp: i64,
+    pub sz_decimals: u32,
+    pub maker_fee: f64,
+    pub taker_fee: f64,
+    pub min_amount: f64,
+    pub min_notional: f64,
 }
 
 /// Python `urllib.parse.quote(coin, safe='@_-')`: keeps spot `@index` names, encodes `:` and `/`.
@@ -226,6 +242,21 @@ impl Hub {
         })?;
         out.sort_by_key(|f| f.received_ns);
         Ok(out)
+    }
+
+    /// Latest market definition published and received by `asof_ns`, looking back one day.
+    pub fn market(&self, coin: &str, asof_ns: i64) -> Result<Market> {
+        let mut best: Option<Market> = None;
+        self.for_each(coin, "metadata", (asof_ns - DAY) / 1_000_000, asof_ns / 1_000_000, |row| {
+            if row.received_ns <= asof_ns {
+                let market = serde_json::from_str::<Frame<Market>>(row.payload)?.data;
+                if market.timestamp <= asof_ns && best.as_ref().is_none_or(|b| market.timestamp > b.timestamp) {
+                    best = Some(market);
+                }
+            }
+            Ok(())
+        })?;
+        best.context("No market metadata known at the requested cutoff")
     }
 }
 
