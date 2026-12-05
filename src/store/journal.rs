@@ -1,0 +1,163 @@
+//! The grid's ledger on disk: append-only JSON lines per table and UTC day while a day is
+//! open, one columnar file per table and day once it is closed.
+//!
+//!   journal/<table>/<YYYY-MM-DD>.jsonl        open days; fsynced before every checkpoint
+//!   tables/<table>/date=<YYYY-MM-DD>.parquet  closed days (DuckDB, pandas, polars)
+//!
+//! The checkpoint stores each open file's length. Lines beyond it were written by work the
+//! checkpoint has not seen, and are cut off at the next start; the same work then writes
+//! them again. So the ledger never has a fill twice, and never misses one.
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{ensure, Context, Result};
+use arrow_array::{ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
+use chrono::DateTime;
+use serde_json::{Map, Value};
+
+use super::parquet;
+
+pub struct Journal {
+    dir: PathBuf,
+    tables: PathBuf,
+    /// Length of every journal file on disk, by `<table>/<day>.jsonl`.
+    lengths: BTreeMap<String, u64>,
+    open: BTreeMap<String, File>,
+}
+
+fn date(day_ns: i64) -> String {
+    DateTime::from_timestamp_nanos(day_ns).format("%Y-%m-%d").to_string()
+}
+
+/// Rows of one JSON-lines file as columns. A column is text, boolean, integer or float by
+/// the values it holds; absent and null values are nulls.
+pub fn columns(text: &str) -> Result<Option<RecordBatch>> {
+    let rows: Vec<Map<String, Value>> = text.lines().map(serde_json::from_str).collect::<Result<_, _>>().context("journal line")?;
+    let mut names: Vec<&String> = rows.iter().flat_map(Map::keys).collect();
+    names.sort();
+    names.dedup();
+    let columns: Vec<(&String, ArrayRef)> = names.into_iter().map(|name| {
+        let values = || rows.iter().map(|row| row.get(name).filter(|v| !v.is_null()));
+        let array: ArrayRef = if values().flatten().any(Value::is_string) {
+            Arc::new(values().map(|v| v.and_then(Value::as_str)).collect::<StringArray>())
+        } else if values().flatten().any(Value::is_boolean) {
+            Arc::new(values().map(|v| v.and_then(Value::as_bool)).collect::<BooleanArray>())
+        } else if values().flatten().all(|v| v.is_i64()) {
+            Arc::new(values().map(|v| v.and_then(Value::as_i64)).collect::<Int64Array>())
+        } else {
+            Arc::new(values().map(|v| v.and_then(Value::as_f64)).collect::<Float64Array>())
+        };
+        (name, array)
+    }).collect();
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(RecordBatch::try_from_iter_with_nullable(columns.into_iter().map(|(name, array)| (name.as_str(), array, true)))?))
+}
+
+impl Journal {
+    /// Open the journal as the checkpoint left it: files are cut back to `lengths`, and
+    /// files the checkpoint does not know are removed.
+    pub fn open(dir: &Path, tables: &Path, lengths: BTreeMap<String, u64>) -> Result<Self> {
+        let mut kept = BTreeMap::new();
+        for table in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|entry| entry.path().is_dir()) {
+            for file in std::fs::read_dir(table.path())?.flatten() {
+                let key = format!("{}/{}", table.file_name().to_string_lossy(), file.file_name().to_string_lossy());
+                match lengths.get(&key) {
+                    Some(&length) => {
+                        let handle = OpenOptions::new().write(true).open(file.path())?;
+                        ensure!(handle.metadata()?.len() >= length, "{key} is shorter than its checkpoint: the journal was lost");
+                        handle.set_len(length)?;
+                        handle.sync_all()?;
+                        kept.insert(key, length);
+                    }
+                    None => std::fs::remove_file(file.path())?,
+                }
+            }
+        }
+        Ok(Self { dir: dir.into(), tables: tables.into(), lengths: kept, open: BTreeMap::new() })
+    }
+
+    pub fn append(&mut self, table: &str, day_ns: i64, line: &str) -> Result<()> {
+        let key = format!("{table}/{}.jsonl", date(day_ns));
+        if !self.open.contains_key(&key) {
+            let path = self.dir.join(&key);
+            std::fs::create_dir_all(path.parent().context("journal directory")?)?;
+            self.open.insert(key.clone(), OpenOptions::new().create(true).append(true).open(&path).with_context(|| path.display().to_string())?);
+        }
+        let file = self.open.get_mut(&key).context("journal file")?;
+        file.write_all(line.as_bytes())?;
+        file.write_all(b"\n")?;
+        *self.lengths.entry(key).or_insert(0) += line.len() as u64 + 1;
+        Ok(())
+    }
+
+    /// Make every appended line durable; returns the lengths to store in the checkpoint.
+    pub fn sync(&mut self) -> Result<BTreeMap<String, u64>> {
+        for file in self.open.values() {
+            file.sync_data()?;
+        }
+        Ok(self.lengths.clone())
+    }
+
+    /// Turn the days before `day_ns` into tables and drop their journal files. Safe to
+    /// repeat after a crash: the table is rewritten whole before the journal file goes.
+    pub fn close_days_before(&mut self, day_ns: i64) -> Result<()> {
+        let today = date(day_ns);
+        for key in self.lengths.keys().filter(|key| key.split_once('/').is_some_and(|(_, file)| file < today.as_str())).cloned().collect::<Vec<_>>() {
+            self.open.remove(&key);
+            let (path, (table, file)) = (self.dir.join(&key), key.split_once('/').context("journal key")?);
+            if let Some(batch) = columns(&std::fs::read_to_string(&path)?)? {
+                let delta: Vec<&str> = batch.schema_ref().fields().iter().map(|f| f.name().as_str()).filter(|name| name.ends_with("_ns")).collect();
+                let target = self.tables.join(table).join(format!("date={}.parquet", file.trim_end_matches(".jsonl")));
+                std::fs::create_dir_all(target.parent().context("table directory")?)?;
+                parquet::write(&target, &batch, &delta, &[])?;
+            }
+            std::fs::remove_file(&path)?;
+            self.lengths.remove(&key);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::time::DAY;
+    use arrow_array::Array;
+
+    /// A restart resumes at the checkpoint: later lines vanish, closed days become tables
+    /// whose columns keep their types and nulls.
+    #[test]
+    fn journal_rolls_back_to_the_checkpoint_and_closes_days() {
+        let root = std::env::temp_dir().join(format!("avmm-journal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, tables) = (root.join("journal"), root.join("tables"));
+        let mut journal = Journal::open(&dir, &tables, BTreeMap::new()).unwrap();
+        journal.append("fills", 0, r#"{"coin":"MNT","time_ns":5,"price":1.5,"maker":true}"#).unwrap();
+        let checkpoint = journal.sync().unwrap();
+        journal.append("fills", 0, r#"{"coin":"MNT","time_ns":7,"price":2,"maker":false}"#).unwrap();
+        journal.append("fills", DAY, r#"{"coin":"MNT","time_ns":9}"#).unwrap();
+        journal.sync().unwrap();
+        drop(journal);
+
+        let mut journal = Journal::open(&dir, &tables, checkpoint).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("fills/1970-01-01.jsonl")).unwrap().lines().count(), 1);
+        assert!(!dir.join("fills/1970-01-02.jsonl").exists(), "a file the checkpoint never saw is dropped");
+        journal.append("fills", 0, r#"{"coin":"MNT","time_ns":8,"price":null,"maker":false}"#).unwrap();
+        journal.sync().unwrap();
+        journal.close_days_before(DAY).unwrap();
+        assert!(!dir.join("fills/1970-01-01.jsonl").exists());
+        let (batches, _) = parquet::read(&tables.join("fills/date=1970-01-01.parquet")).unwrap();
+        let batch = &batches[0];
+        assert_eq!(batch.schema().fields().iter().map(|f| format!("{}:{}", f.name(), f.data_type())).collect::<Vec<_>>(),
+                   ["coin:Utf8", "maker:Boolean", "price:Float64", "time_ns:Int64"]);
+        let times = batch.column(3).as_any().downcast_ref::<Int64Array>().unwrap();
+        let prices = batch.column(2).as_any().downcast_ref::<Float64Array>().unwrap();
+        assert_eq!((times.values().to_vec(), prices.value(0), prices.is_null(1)), (vec![5, 8], 1.5, true));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
