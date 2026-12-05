@@ -13,7 +13,7 @@ anyhow = "=1.0.104"
 arrow-array = "=59.2.0"
 arrow-schema = "=59.2.0"
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
-clap = { version = "=4.6.6", features = ["derive"] }
+clap = { version = "=4.6.6", features = ["derive", "env"] }
 parquet = { version = "=59.2.0", default-features = false, features = ["arrow", "zstd"] }
 rayon = "=1.10.0"
 serde = { version = "=1.0.229", features = ["derive"] }

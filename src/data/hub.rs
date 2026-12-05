@@ -137,6 +137,22 @@ impl Hub {
         Self { roots }
     }
 
+    /// Perp coins in the archive. Spot `@n` markets, pairs and namespaced (builder) markets,
+    /// whose directory names are percent-encoded, are left out.
+    pub fn perps(&self) -> Result<Vec<String>> {
+        let mut coins = Vec::new();
+        for root in &self.roots {
+            for path in list(&root.join("events"))? {
+                if let Some(coin) = name(&path).filter(|n| path.is_dir() && !n.starts_with(['@', '_']) && !n.contains('%')) {
+                    coins.push(coin.to_string());
+                }
+            }
+        }
+        coins.sort();
+        coins.dedup();
+        Ok(coins)
+    }
+
     /// Parquet files in the hour partitions that overlap `[start_ms, end_ms]`, in time order.
     /// Same rule as `hl_reader.files`: rows are not filtered, only whole hour directories.
     pub fn files(&self, coin: &str, stream: &str, start_ms: i64, end_ms: i64) -> Result<Vec<PathBuf>> {

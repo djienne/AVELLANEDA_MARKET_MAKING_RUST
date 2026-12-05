@@ -27,11 +27,14 @@ pub struct Top {
     pub exchange_ms: Option<i64>,
     pub received_ns: i64,
     pub mid: f64,
+    /// Best ask minus best bid, price units.
+    pub spread: f64,
 }
 
 impl From<&Book> for Top {
     fn from(book: &Book) -> Self {
-        Self { exchange_ms: book.exchange_ms, received_ns: book.received_ns, mid: book.mid() }
+        Self { exchange_ms: book.exchange_ms, received_ns: book.received_ns, mid: book.mid(),
+               spread: book.asks.px[0] - book.bids.px[0] }
     }
 }
 
@@ -42,6 +45,7 @@ pub struct Quote {
     pub available_ns: i64,
     pub clock_valid: bool,
     pub mid: f64,
+    pub spread: f64,
 }
 
 /// Quotes with event time in `[start, end]` and available by `end`, in (event, receipt)
@@ -50,7 +54,7 @@ pub fn quotes(tops: &[Top], start_ns: i64, end_ns: i64) -> Vec<Quote> {
     let mut out: Vec<Quote> = tops.iter().filter_map(|top| {
         let (event_ns, available_ns, clock_valid) = clocks(top.exchange_ms, top.received_ns);
         (event_ns >= start_ns && event_ns <= end_ns && available_ns <= end_ns)
-            .then_some(Quote { event_ns, received_ns: top.received_ns, available_ns, clock_valid, mid: top.mid })
+            .then_some(Quote { event_ns, received_ns: top.received_ns, available_ns, clock_valid, mid: top.mid, spread: top.spread })
     }).collect();
     out.sort_by_key(|q| (q.event_ns, q.received_ns));
     out.dedup_by_key(|q| (q.event_ns, q.received_ns));
@@ -126,7 +130,7 @@ mod tests {
 
     fn quote(event_s: f64, received_s: f64, mid: f64) -> Quote {
         let (event_ns, received_ns) = ((event_s * 1e9) as i64, (received_s * 1e9) as i64);
-        Quote { event_ns, received_ns, available_ns: event_ns.max(received_ns), clock_valid: true, mid }
+        Quote { event_ns, received_ns, available_ns: event_ns.max(received_ns), clock_valid: true, mid, spread: 0.0 }
     }
 
     #[test]

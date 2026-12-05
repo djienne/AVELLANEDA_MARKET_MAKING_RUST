@@ -19,6 +19,7 @@ services:
     environment:
       CARGO_TARGET_DIR: /target
       AVMM_HUB: /hub
+      AVMM_OBS: /src/runtime/obs
     volumes:
       - .:/src
       - avmm-target:/target

@@ -1,11 +1,15 @@
 //! UTC time as integer nanoseconds since the epoch, with RFC 3339 text at the edges.
 use anyhow::{Context, Result};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 
 pub const SECOND: i64 = 1_000_000_000;
 pub const MINUTE: i64 = 60 * SECOND;
 pub const HOUR: i64 = 60 * MINUTE;
 pub const DAY: i64 = 24 * HOUR;
+
+pub fn now_ns() -> i64 {
+    Utc::now().timestamp_nanos_opt().expect("clock within range")
+}
 
 pub fn floor_to(t_ns: i64, step_ns: i64) -> i64 {
     t_ns.div_euclid(step_ns) * step_ns
@@ -19,6 +23,12 @@ pub fn ceil_to(t_ns: i64, step_ns: i64) -> i64 {
 pub fn parse_iso(text: &str) -> Result<i64> {
     DateTime::parse_from_rfc3339(text).with_context(|| format!("timestamp {text}"))?
         .timestamp_nanos_opt().context("timestamp out of range")
+}
+
+/// UTC midnight of a `YYYY-MM-DD` date.
+pub fn parse_day(text: &str) -> Result<i64> {
+    let date = NaiveDate::parse_from_str(text, "%Y-%m-%d").with_context(|| format!("date {text}"))?;
+    date.and_hms_opt(0, 0, 0).context("midnight")?.and_utc().timestamp_nanos_opt().context("date out of range")
 }
 
 pub fn format_iso(t_ns: i64) -> String {
