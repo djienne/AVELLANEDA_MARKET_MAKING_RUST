@@ -21,7 +21,7 @@ use parquet::arrow::ProjectionMask;
 use serde::{Deserialize, Serialize};
 
 use crate::hl::messages::{AssetCtx, Frame, Funding as FundingMsg, L2Book, Level, Trade as TradeMsg};
-use crate::time::DAY;
+use crate::time::{DAY, HOUR};
 
 /// Levels kept per side. The fast feed (`l2_fast`) carries at most five.
 /// Ceiling: reading `l2_slow` (20 levels) needs a larger DEPTH or a second type.
@@ -277,18 +277,24 @@ impl Hub {
         Ok(out)
     }
 
-    /// Latest market definition published and received by `asof_ns`, looking back one day.
+    /// Latest market definition published and received by `asof_ns`, looking back one day
+    /// (the last two hours first: the hub publishes it hourly).
     pub fn market(&self, coin: &str, asof_ns: i64) -> Result<Market> {
         let mut best: Option<Market> = None;
-        self.for_each(coin, "metadata", (asof_ns - DAY) / 1_000_000, asof_ns / 1_000_000, |row| {
-            if row.received_ns <= asof_ns {
-                let market = serde_json::from_str::<Frame<Market>>(row.payload)?.data;
-                if market.timestamp <= asof_ns && best.as_ref().is_none_or(|b| market.timestamp > b.timestamp) {
-                    best = Some(market);
+        for lookback in [2 * HOUR, DAY] {
+            self.for_each(coin, "metadata", (asof_ns - lookback) / 1_000_000, asof_ns / 1_000_000, |row| {
+                if row.received_ns <= asof_ns {
+                    let market = serde_json::from_str::<Frame<Market>>(row.payload)?.data;
+                    if market.timestamp <= asof_ns && best.as_ref().is_none_or(|b| market.timestamp > b.timestamp) {
+                        best = Some(market);
+                    }
                 }
+                Ok(())
+            })?;
+            if best.is_some() {
+                break;
             }
-            Ok(())
-        })?;
+        }
         best.context("No market metadata known at the requested cutoff")
     }
 }

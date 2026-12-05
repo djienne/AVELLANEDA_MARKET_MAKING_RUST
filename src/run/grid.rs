@@ -27,7 +27,7 @@ use crate::sim::account::{run, Account, Config, Latency, Queue, Strategy};
 use crate::sim::tape::{prepare, FundingSource, Market, Schedule, Span, LATE};
 use crate::store::journal::Journal;
 use crate::store::obs::ObsStore;
-use crate::time::{floor_to, format_iso, DAY, HOUR, MINUTE, SECOND};
+use crate::time::{floor_to, DAY, HOUR, MINUTE, SECOND};
 
 const REFIT: i64 = 15 * MINUTE;
 /// A refit becomes usable this long after its data cutoff.
@@ -236,6 +236,10 @@ impl Window {
 pub struct CoinRun {
     pub state: CoinState,
     window: Window,
+    /// Seconds spent reading the archive, refitting, and replaying, since this process started.
+    pub spent: [f64; 3],
+    /// The market definition known at the start of an hour, or why there is none.
+    market: Option<(i64, Result<crate::data::hub::Market, String>)>,
 }
 
 /// Realized daily volatility of log returns from one day of one-second mids (5-s returns
@@ -263,7 +267,7 @@ impl CoinRun {
 
     pub fn resume(state: CoinState) -> Self {
         let window = Window { loaded_ns: state.cursor_ns - DAY - HOUR, ..Window::default() };
-        Self { state, window }
+        Self { state, window, spent: [0.0; 3], market: None }
     }
 
     /// A new UTC day: fix the reference volatility and every rho cell's gamma. A rho cell
@@ -300,9 +304,18 @@ impl CoinRun {
         let mut published = Vec::new();
         let first = floor_to(from - PUBLISH_DELAY + REFIT - 1, REFIT);
         for cutoff in (0..).map(|i| first + i * REFIT).take_while(|c| c + PUBLISH_DELAY < to) {
-            let estimates = hub.market(&state.coin, cutoff).and_then(|market| estimate_variants(
-                &state.market.pair, &Inputs { tops: &self.window.tops, trades: &self.window.trades, contexts: &self.window.contexts, market: &market },
-                cutoff, spec.stake, true, &horizons));
+            // Precision and fees as known when the cutoff's hour began: one archive lookup
+            // an hour instead of one a refit, and the same answer however spans are cut.
+            let hour = floor_to(cutoff, HOUR);
+            if self.market.as_ref().is_none_or(|(known, _)| *known != hour) {
+                self.market = Some((hour, hub.market(&state.coin, hour).map_err(|e| format!("{e:#}"))));
+            }
+            let estimates = match &self.market.as_ref().expect("set above").1 {
+                Ok(market) => estimate_variants(&state.market.pair, &Inputs { tops: &self.window.tops, trades: &self.window.trades,
+                                                                              contexts: &self.window.contexts, market },
+                                                cutoff, spec.stake, true, &horizons),
+                Err(reason) => Err(anyhow::anyhow!("{reason}")),
+            };
             published.push(cutoff + PUBLISH_DELAY);
             for (v, horizon) in horizons.iter().enumerate() {
                 let estimate = match &estimates {
@@ -353,12 +366,14 @@ impl CoinRun {
     /// One span of at most 15 minutes. Reading the archive is the only step that can fail,
     /// and it comes first.
     fn span(&mut self, hub: &Hub, store: &ObsStore, spec: &Spec, end: i64, published_ns: i64, lines: &mut Lines) -> Result<()> {
-        let cursor = self.state.cursor_ns;
+        let (cursor, clock) = (self.state.cursor_ns, std::time::Instant::now());
         self.window.ensure(hub, &self.state.coin, end + LATE, published_ns, cursor - TAIL)?;
         if self.state.sigma_day_ns != floor_to(cursor, DAY) {
             self.new_day(hub, store, spec, floor_to(cursor, DAY), lines);
         }
+        let read = clock.elapsed().as_secs_f64();
         let (schedules, published) = self.refit(hub, spec, cursor, end, lines);
+        let refit = clock.elapsed().as_secs_f64() - read;
         let (state, window) = (&mut self.state, &self.window);
         let recent = window.trades.partition_point(|t| t.received_ns < cursor - TAIL);
         let span = Span { start_ns: cursor, end_ns: end, seed: state.market.physical.is_none(), terminal: end % DAY == 0,
@@ -401,6 +416,7 @@ impl CoinRun {
             }
         }
         self.window.trim(end);
+        self.spent = [self.spent[0] + read, self.spent[1] + refit, self.spent[2] + clock.elapsed().as_secs_f64() - read - refit];
         Ok(())
     }
 }
@@ -435,7 +451,9 @@ impl Grid {
         std::fs::create_dir_all(dir)?;
         let spec_path = dir.join("spec.json");
         let spec = if spec_path.is_file() {
-            serde_json::from_str(&std::fs::read_to_string(&spec_path)?).context("spec.json")?
+            let existing: Spec = serde_json::from_str(&std::fs::read_to_string(&spec_path)?).context("spec.json")?;
+            anyhow::ensure!(spec.is_none_or(|wanted| wanted == existing), "{} holds a grid with another specification; use a new directory", dir.display());
+            existing
         } else {
             let spec = spec.context("a new grid needs --coins and --from")?;
             write_atomic(&spec_path, &serde_json::to_string_pretty(&spec)?)?;
@@ -498,13 +516,3 @@ pub fn live_target(hub: &Hub, coin: &str, now_ns: i64) -> Result<(i64, i64)> {
     Ok((floor_to(published - LATE, SECOND), published))
 }
 
-/// One line per account for the report: coin, cell, scenario and its slot.
-pub fn rows(grid: &Grid) -> impl Iterator<Item = (&CoinState, &Cell, &Scenario, &Account, &Slot)> {
-    grid.coins.iter().flat_map(move |run| run.state.accounts.iter().zip(&run.state.slots)
-        .map(move |(account, slot)| (&run.state, &grid.spec.cells[slot.cell], &grid.spec.scenarios[slot.scenario], account, slot)))
-}
-
-pub fn describe(grid: &Grid) -> String {
-    format!("{} coins x {} cells x {} scenarios = {} accounts, at {}", grid.spec.coins.len(), grid.spec.cells.len(), grid.spec.scenarios.len(),
-            grid.coins.iter().map(|run| run.state.accounts.len()).sum::<usize>(), format_iso(grid.cursor()))
-}
