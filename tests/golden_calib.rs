@@ -78,7 +78,7 @@ fn check(coin: &str) {
         let market = hub.market(coin, asof).unwrap();
         let loaded = loading.elapsed();
         let fitting = std::time::Instant::now();
-        let got = estimate(&want.pair, &Inputs { tops: &tops, trades: &trades, contexts: &contexts, market: &market }, asof, 50.0).unwrap();
+        let got = estimate(&want.pair, &Inputs { tops: &tops, trades: &trades, contexts: &contexts, market: &market }, asof, 50.0, false).unwrap();
         println!("{coin} {}: load {loaded:.2?}, estimate {:.2?} (Python: {} books)", case.asof, fitting.elapsed(), tops.len());
 
         // Windows and the 5-s grid the estimator was fitted on.

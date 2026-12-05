@@ -43,14 +43,14 @@ pub struct Row<'a> {
     pub payload: &'a str,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Side {
     pub n: usize,
     pub px: [f64; DEPTH],
     pub sz: [f64; DEPTH],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Book {
     pub exchange_ms: Option<i64>,
     pub received_ns: i64,
@@ -179,6 +179,23 @@ impl Hub {
             }
         }
         Ok(found)
+    }
+
+    /// Receipt time before which every row of every stream is published, judged from one
+    /// busy stream of `coin`. The hub seals a write-ahead log about once a minute and
+    /// publishes it whole, one part per stream, named by the log's start time, before it
+    /// touches the next log. So once a part of log n+1 is visible, log n is complete.
+    /// `None`: the newest hour holds no uncompacted part (nothing is being written).
+    pub fn watermark(&self, coin: &str, stream: &str) -> Result<Option<i64>> {
+        let mut newest = None;
+        for root in &self.roots {
+            let base = root.join("events").join(coin_key(coin)).join(stream);
+            let Some(date) = list(&base).unwrap_or_default().into_iter().max() else { continue };
+            let Some(hour) = list(&date)?.into_iter().max() else { continue };
+            let stems = list(&hour)?.into_iter().filter_map(|p| name(&p)?.split_once('-')?.0.parse::<i64>().ok());
+            newest = newest.max(stems.max());
+        }
+        Ok(newest)
     }
 
     /// Calls `visit` once per distinct event, in file order.

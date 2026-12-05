@@ -1,0 +1,530 @@
+//! One simulated account on the paper exchange (port of `backtest.replay`, gap-aware).
+//!
+//! Fills come from public data, never from our own demand: a resting order fills from
+//! prints at its price once the queue ahead is consumed, or from prints through its price,
+//! always capped by the printed volume. Decisions see only books already received;
+//! placements and cancellations take effect one latency later, and the old order stays
+//! exposed until its cancellation does. Not modelled: our market impact, hidden liquidity,
+//! self-trade prevention.
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use super::tape::{Event, Kind, Market, Tape};
+use crate::calib::grid::MAX_AGE;
+use crate::calib::params::{validate, Params, HORIZON};
+use crate::data::hub::Book;
+use crate::model::quote::{fixed_quote, liquidation, quote_decision, Action, Policy};
+use crate::time::{DAY, SECOND};
+
+/// Liquidate when the position is worth 1 % of its entry notional less than at entry.
+pub const POSITION_STOP: f64 = 0.01;
+/// The account stops for good after losing this much from its equity peak, USDC.
+pub const TRIAL_DRAWDOWN: f64 = 10.0;
+const BOOK_GAP: &str = "Book gap during order/inventory exposure";
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Strategy {
+    Model(Policy),
+    /// Reference without a model: a quote 5 bp from mid.
+    FixedQuote,
+}
+
+/// How much of the displayed size at our price is ahead of us.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Queue {
+    /// Pessimistic (the reference): every cancellation is behind us unless the level
+    /// shrinks below our estimate.
+    RiskAverse,
+    /// Cancellations hit the queue ahead with probability ahead^n / (ahead^n + behind^n).
+    /// An uncalibrated prior between the two bounds.
+    PowerProb(f64),
+    /// Optimistic bound: we join at the front.
+    FrontOfQueue,
+}
+
+/// Delay between a decision and its effect at the venue, seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Latency {
+    Fixed(f64),
+    LogNormal { median: f64, sigma: f64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Config {
+    pub strategy: Strategy,
+    /// Which calibration variant of the market this account reads.
+    pub variant: usize,
+    pub latency: Latency,
+    pub queue: Queue,
+    /// Added to every fee, as a fraction of notional.
+    pub fee_extra: f64,
+    pub all_taker: bool,
+    /// Entries are post-only (ALO): a bid that would cross at acceptance is rejected.
+    pub post_only: bool,
+    /// Passive exits are post-only too. The reference lets them cross as takers.
+    pub post_only_exits: bool,
+    /// Leave a resting order alone when the new decision repeats its side and price,
+    /// instead of cancelling and replacing it every 15 s.
+    pub keep_unchanged: bool,
+    /// The trial ends after this many days; `None` runs until the drawdown stop.
+    pub trial_days: Option<i64>,
+    pub seed: u64,
+}
+
+impl Config {
+    /// The reference replay: model policy, 1-s latency, pessimistic queue, post-only entries.
+    pub fn reference() -> Self {
+        Self { strategy: Strategy::Model(Policy::default()), variant: 0, latency: Latency::Fixed(1.0), queue: Queue::RiskAverse,
+               fee_extra: 0.0, all_taker: false, post_only: true, post_only_exits: false, keep_unchanged: false,
+               trial_days: Some(7), seed: 0 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Fill {
+    pub time_ns: i64,
+    pub buy: bool,
+    pub quantity: f64,
+    pub price: f64,
+    pub fee: f64,
+    pub maker: bool,
+}
+
+/// One round trip, flat to flat.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Cycle {
+    pub entry_ns: i64,
+    pub exit_ns: i64,
+    pub pnl: f64,
+    /// False when a capture gap overlapped it: its fills cannot be trusted.
+    pub observable: bool,
+}
+
+/// Persistent risk latch. Absent equity never advances the high-water mark.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Trial {
+    pub started_ns: Option<i64>,
+    pub peak_equity: Option<f64>,
+    pub equity: Option<f64>,
+    pub stopped: Option<String>,
+}
+
+impl Trial {
+    fn update(&mut self, equity: Option<f64>, now_ns: i64, eligible: bool, days: Option<i64>) {
+        let Some(equity) = equity.filter(|e| e.is_finite() && self.stopped.is_none()) else { return };
+        let started = match self.started_ns {
+            Some(started) => started,
+            None if eligible => { self.peak_equity = Some(equity); *self.started_ns.insert(now_ns) }
+            None => return,
+        };
+        let peak = self.peak_equity.unwrap_or(equity).max(equity);
+        (self.peak_equity, self.equity) = (Some(peak), Some(equity));
+        if peak - equity >= TRIAL_DRAWDOWN {
+            self.stopped = Some("trial_drawdown".into());
+        } else if days.is_some_and(|days| now_ns - started >= days * DAY) {
+            self.stopped = Some("trial_complete".into());
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Order {
+    id: u64,
+    buy: bool,
+    price: f64,
+    remaining: f64,
+    /// Accepted by the venue.
+    active: bool,
+    /// Displayed size ahead of us; `None` while our price is beyond the captured depth.
+    ahead: Option<f64>,
+    /// A capture gap overlapped it.
+    uncertain: bool,
+    /// A quote, as opposed to a liquidation.
+    passive: bool,
+    /// Level size at the last book, and volume printed at our price since.
+    level: f64,
+    printed: f64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum Dynamic {
+    Activate(u64),
+    Cancel,
+}
+
+/// Side, price, quantity and whether it is a passive quote.
+type Plan = (bool, f64, f64, bool);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Account {
+    pub cfg: Config,
+    /// USDC since the start; base units held.
+    pub cash: f64,
+    pub quantity: f64,
+    pub fees: f64,
+    pub funding_paid: f64,
+    order: Option<Order>,
+    orders: u64,
+    /// Our own pending events, in the order they were scheduled.
+    pending: Vec<(i64, Dynamic)>,
+    pending_cancel: bool,
+    first_fill: Option<i64>,
+    cycle_cash: f64,
+    cycle_notional: f64,
+    cooldown_ns: i64,
+    closed_pending: bool,
+    cycle_uncertain: bool,
+    force_gap_exit: bool,
+    pub trial: Trial,
+    rng: u64,
+    /// Outputs, appended as they happen; the caller may drain them.
+    pub fills: Vec<Fill>,
+    pub cycles: Vec<Cycle>,
+    pub errors: BTreeSet<String>,
+    pub gap_events: u64,
+    /// Latest wealth if liquidated into the received book, its peak and largest fall.
+    pub liquidation_pnl: Option<f64>,
+    peak_pnl: f64,
+    pub max_drawdown: f64,
+    pub placed: u64,
+    pub cancelled: u64,
+    /// Post-only orders the venue would have rejected.
+    pub rejected: u64,
+}
+
+fn event_ns(book: &Book) -> i64 {
+    book.exchange_ms.unwrap_or(0) * 1_000_000
+}
+
+fn fresh(book: Option<&Book>, at: i64) -> Option<&Book> {
+    book.filter(|b| at - event_ns(b) <= MAX_AGE)
+}
+
+/// Displayed same-side size at `price`; zero inside the captured depth with no level there;
+/// `None` beyond the captured depth, where a missing level never implies an empty queue.
+fn visible_queue(book: &Book, buy: bool, price: f64) -> Option<f64> {
+    let side = if buy { &book.bids } else { &book.asks };
+    if let Some(i) = (0..side.n).find(|i| (side.px[*i] - price).abs() < 1e-8) {
+        return Some(side.sz[i]);
+    }
+    let last = side.px[side.n.checked_sub(1)?];
+    (if buy { price >= last } else { price <= last }).then_some(0.0)
+}
+
+impl Account {
+    pub fn new(cfg: Config) -> Self {
+        Self { cfg, cash: 0.0, quantity: 0.0, fees: 0.0, funding_paid: 0.0, order: None, orders: 0, pending: Vec::new(),
+               pending_cancel: false, first_fill: None, cycle_cash: 0.0, cycle_notional: 0.0, cooldown_ns: 0, closed_pending: false,
+               cycle_uncertain: false, force_gap_exit: false, trial: Trial::default(), rng: cfg.seed, fills: Vec::new(),
+               cycles: Vec::new(), errors: BTreeSet::new(), gap_events: 0, liquidation_pnl: None, peak_pnl: 0.0, max_drawdown: 0.0,
+               placed: 0, cancelled: 0, rejected: 0 }
+    }
+
+    pub fn has_order(&self) -> bool {
+        self.order.is_some()
+    }
+
+    fn params<'a>(&self, m: &'a Market) -> Option<&'a Params> {
+        m.calib[self.cfg.variant].0.as_deref()
+    }
+
+    /// Standard normal draw (SplitMix64, Box–Muller).
+    fn normal(&mut self) -> f64 {
+        let mut uniform = || {
+            self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (u, v) = (1.0 - uniform(), uniform());
+        (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+    }
+
+    fn latency(&mut self) -> i64 {
+        (1e9 * match self.cfg.latency {
+            Latency::Fixed(seconds) => seconds,
+            Latency::LogNormal { median, sigma } => median * (sigma * self.normal()).exp(),
+        }).round() as i64
+    }
+
+    /// A capture problem while exposed: the order and the open cycle can no longer be trusted.
+    fn capture_gap(&mut self, reason: &str) {
+        if self.quantity == 0.0 && self.order.is_none() {
+            return;
+        }
+        self.errors.insert(reason.into());
+        self.gap_events += 1;
+        if let Some(order) = &mut self.order {
+            order.uncertain = true;
+        }
+        if self.quantity != 0.0 {
+            (self.cycle_uncertain, self.force_gap_exit) = (true, true);
+        }
+    }
+
+    /// Wealth if the position were sold into `book` now. Flat cash needs no price.
+    fn mark(&self, at: i64, book: Option<&Book>, m: &Market) -> Option<f64> {
+        if self.quantity <= 1e-12 {
+            return Some(self.cash);
+        }
+        let fee = self.params(m).map_or(0.00045, |p| p.market.taker_fee) + self.cfg.fee_extra;
+        Some(self.cash + liquidation(fresh(book, at)?, self.quantity, fee).ok()?.0)
+    }
+
+    fn observe(&mut self, value: f64) {
+        self.liquidation_pnl = Some(value);
+        self.peak_pnl = self.peak_pnl.max(value);
+        self.max_drawdown = self.max_drawdown.max(self.peak_pnl - value);
+    }
+
+    fn fill(&mut self, at: i64, buy: bool, amount: f64, price: f64, taker: bool, uncertain: bool, m: &Market) {
+        let Some(market) = self.params(m).map(|p| &p.market).filter(|_| amount > 1e-12) else { return };
+        if buy && self.quantity <= 1e-12 {
+            (self.first_fill, self.cycle_cash, self.cycle_notional) = (Some(at), self.cash, 0.0);
+            (self.cycle_uncertain, self.force_gap_exit) = (uncertain, uncertain);
+        }
+        if buy {
+            self.cycle_notional += amount * price;
+        }
+        let maker = !(taker || self.cfg.all_taker);
+        let cost = amount * price * (if maker { market.maker_fee } else { market.taker_fee } + self.cfg.fee_extra);
+        self.fees += cost;
+        self.cash += if buy { -amount * price - cost } else { amount * price - cost };
+        self.quantity += if buy { amount } else { -amount };
+        self.fills.push(Fill { time_ns: at, buy, quantity: amount, price, fee: cost, maker });
+        if self.quantity < 1e-10 {
+            self.quantity = 0.0;
+            self.cycles.push(Cycle { entry_ns: self.first_fill.unwrap_or(at), exit_ns: at, pnl: self.cash - self.cycle_cash,
+                                     observable: !self.cycle_uncertain });
+            (self.cycle_uncertain, self.force_gap_exit, self.first_fill, self.closed_pending) = (false, false, None, true);
+        }
+    }
+
+    /// Take what the visible book offers at or inside the order's limit, as a taker.
+    fn execute_marketable(&mut self, at: i64, m: &Market) {
+        let Some(book) = fresh(m.physical.as_ref(), at) else { return }; // unseen book: the order just rests
+        let Some(mut order) = self.order.take() else { return };
+        let side = if order.buy { &book.asks } else { &book.bids };
+        for i in 0..side.n {
+            if (order.buy && side.px[i] > order.price) || (!order.buy && side.px[i] < order.price) {
+                break;
+            }
+            let amount = order.remaining.min(side.sz[i]).min(if order.buy { order.remaining } else { self.quantity });
+            self.fill(at, order.buy, amount, side.px[i], true, order.uncertain, m);
+            order.remaining -= amount;
+            if order.remaining < 1e-10 {
+                return;
+            }
+        }
+        self.order = Some(order);
+    }
+
+    /// Re-estimate the queue ahead from a new book.
+    fn update_queue(&mut self, book: &Book) {
+        let queue = self.cfg.queue;
+        let Some(order) = self.order.as_mut().filter(|o| o.active) else { return };
+        let Some(size) = visible_queue(book, order.buy, order.price) else { return };
+        order.ahead = Some(match (order.ahead, queue) {
+            (None, Queue::FrontOfQueue) => 0.0,
+            (None, _) => size,
+            (Some(ahead), Queue::PowerProb(n)) => {
+                // The level shrank by more than the prints explain: someone cancelled.
+                let cancelled = order.level - size - order.printed;
+                let behind = (order.level - ahead).max(0.0);
+                let share = if ahead > 0.0 { ahead.powf(n) / (ahead.powf(n) + behind.powf(n)) } else { 0.0 };
+                let ahead = if cancelled > 0.0 { ahead - share * cancelled + (behind - (1.0 - share) * cancelled).min(0.0) } else { ahead };
+                ahead.max(0.0).min(size)
+            }
+            (Some(ahead), _) => ahead.min(size),
+        });
+        (order.level, order.printed) = (size, 0.0);
+    }
+
+    /// What to do now with no order resting. Risk decisions see only received books.
+    fn plan(&mut self, at: i64, m: &Market) -> Option<Plan> {
+        if self.closed_pending {
+            let lock = SECOND * match self.cfg.strategy { Strategy::Model(policy) => policy.lock_seconds, Strategy::FixedQuote => 900 };
+            (self.cooldown_ns, self.closed_pending) = ((at.div_euclid(lock) + 1) * lock, false);
+        }
+        let value = self.mark(at, m.received.as_ref(), m);
+        let (params, accepted) = (self.params(m), m.calib[self.cfg.variant].1);
+        let eligible = accepted && params.is_some_and(|p| validate(p, &m.pair, at, true).is_ok()) && at >= m.uncertain_until_ns;
+        self.trial.update(value.map(|v| 1000.0 + v), at, eligible, self.cfg.trial_days);
+        if let Some(value) = value {
+            self.observe(value);
+        }
+        let stopped = self.trial.stopped.is_some();
+        let mut protective = stopped || !eligible || self.force_gap_exit;
+        if let (true, Some(first)) = (self.quantity != 0.0, self.first_fill) {
+            protective |= at - first >= HORIZON * SECOND;
+            protective |= value.is_some_and(|v| v - self.cycle_cash <= -POSITION_STOP * self.cycle_notional);
+        }
+        if self.quantity == 0.0 && (!eligible || stopped || at < self.cooldown_ns) {
+            return None;
+        }
+        let (book, params) = (fresh(m.received.as_ref(), at)?, params?);
+        if self.quantity != 0.0 && protective {
+            let price = liquidation(book, self.quantity, params.market.taker_fee + self.cfg.fee_extra).ok()?.1;
+            return Some((false, price, self.quantity, false));
+        }
+        let remaining = self.first_fill.map_or(HORIZON as f64, |first| HORIZON as f64 - (at - first) as f64 / 1e9);
+        let decision = match self.cfg.strategy {
+            Strategy::Model(policy) => quote_decision(params, &policy, book, at, self.quantity, remaining),
+            Strategy::FixedQuote => fixed_quote(params, book, self.quantity, remaining),
+        }.ok()?;
+        match decision.action {
+            Action::Wait => None,
+            action => Some((action == Action::Buy, decision.price?, decision.quantity, action != Action::Liquidate)),
+        }
+    }
+
+    fn decide(&mut self, at: i64, m: &Market) {
+        if let Some((buy, price, remaining, passive)) = self.plan(at, m) {
+            self.orders += 1;
+            self.placed += 1;
+            self.order = Some(Order { id: self.orders, buy, price, remaining, active: false, ahead: None, uncertain: false,
+                                      passive, level: 0.0, printed: 0.0 });
+            let at = at + self.latency();
+            self.pending.push((at, Dynamic::Activate(self.orders)));
+        }
+    }
+
+    /// The venue accepts the order: post-only check, then anything marketable, then the queue.
+    fn activate(&mut self, at: i64, id: u64, m: &Market) {
+        let (post_only, post_only_exits) = (self.cfg.post_only, self.cfg.post_only_exits);
+        let Some(order) = self.order.as_mut().filter(|o| o.id == id) else { return };
+        order.active = true;
+        let book = fresh(m.physical.as_ref(), at);
+        let crosses = book.is_some_and(|b| if order.buy { b.asks.px[0] <= order.price } else { b.bids.px[0] >= order.price });
+        if crosses && if order.buy { post_only } else { order.passive && post_only_exits } {
+            self.order = None; // rejected; the next loop decides again
+            self.rejected += 1;
+        }
+        self.execute_marketable(at, m);
+        if let Some(book) = book {
+            self.update_queue(book);
+        }
+    }
+
+    /// Run our own events due strictly before `before_ns`. Call before every tape event.
+    pub fn drain(&mut self, before_ns: i64, m: &Market) {
+        while let Some(i) = (0..self.pending.len()).filter(|i| self.pending[*i].0 < before_ns).min_by_key(|i| self.pending[*i].0) {
+            match self.pending.remove(i) {
+                (at, Dynamic::Activate(id)) => self.activate(at, id, m),
+                (at, Dynamic::Cancel) => {
+                    (self.order, self.pending_cancel) = (None, false);
+                    self.decide(at, m);
+                }
+            }
+        }
+    }
+
+    /// One tape event, seen before the market state absorbs it.
+    pub fn handle(&mut self, event: &Event, m: &Market, tape: &Tape) {
+        let at = event.at_ns;
+        match event.kind {
+            Kind::Book { index, gap } => {
+                if gap {
+                    self.capture_gap(BOOK_GAP);
+                }
+                self.update_queue(&tape.books[index as usize]);
+            }
+            Kind::UncertainClock { .. } => self.capture_gap("Rejected clock during order/inventory exposure"),
+            Kind::Loop => {
+                if fresh(m.physical.as_ref(), at).is_none() {
+                    self.capture_gap(BOOK_GAP);
+                }
+                if self.pending_cancel {
+                } else if self.order.is_none() {
+                    self.decide(at, m);
+                } else if !(self.cfg.keep_unchanged && self.unchanged(at, m)) {
+                    // The old order stays exposed until the cancellation takes effect.
+                    self.pending_cancel = true;
+                    self.cancelled += 1;
+                    let at = at + self.latency();
+                    self.pending.push((at, Dynamic::Cancel));
+                }
+            }
+            Kind::Trade { buy, px, sz } => self.print(at, buy, px, sz, m),
+            Kind::Funding { rate, mark } if self.quantity != 0.0 => {
+                match mark.filter(|p| p.is_finite()).or_else(|| m.physical.as_ref().map(Book::mid)) {
+                    Some(price) => {
+                        let charge = self.quantity * price * rate;
+                        self.cash -= charge;
+                        self.funding_paid += charge;
+                    }
+                    None => { self.errors.insert("Funding mark unavailable".into()); }
+                }
+            }
+            Kind::MissingFunding if self.quantity != 0.0 => self.capture_gap("Settled funding observation missing"),
+            Kind::Terminal => {
+                self.order = None;
+                if self.mark(at, m.physical.as_ref(), m).is_none() {
+                    self.errors.insert("Terminal liquidation unobservable".into());
+                    return;
+                }
+                if let (true, Some(book), Some(p)) = (self.quantity != 0.0, m.physical.as_ref(), self.params(m)) {
+                    let (taker, extra) = (p.market.taker_fee, self.cfg.fee_extra);
+                    if let Ok((proceeds, _)) = liquidation(book, self.quantity, taker + extra) {
+                        self.fill(at, false, self.quantity, proceeds / self.quantity / (1.0 - taker - extra), true, false, m);
+                    }
+                }
+                self.observe(self.cash);
+            }
+            _ => {}
+        }
+    }
+
+    fn unchanged(&mut self, at: i64, m: &Market) -> bool {
+        let plan = self.plan(at, m);
+        matches!((plan, &self.order), (Some((buy, price, ..)), Some(order)) if order.buy == buy && (order.price - price).abs() < 1e-12)
+    }
+
+    /// A public print against our resting order.
+    fn print(&mut self, at: i64, buy: bool, px: f64, sz: f64, m: &Market) {
+        if !self.order.as_ref().is_some_and(|o| o.active) {
+            return;
+        }
+        let Some(mut order) = self.order.take() else { return };
+        let touched = buy != order.buy && (px - order.price).abs() < 1e-8;
+        let crossed = buy != order.buy && if order.buy { px < order.price } else { px > order.price };
+        let mut amount = sz;
+        if touched {
+            let Some(ahead) = order.ahead else {
+                self.order = Some(order); // no queue claim outside the observed depth
+                return;
+            };
+            let consumed = amount.min(ahead);
+            order.ahead = Some(ahead - consumed);
+            order.printed += sz;
+            amount -= consumed;
+        }
+        if crossed {
+            order.ahead = Some(0.0);
+        }
+        if (crossed || touched) && amount > 1e-12 {
+            // Even a through-print fills no more than it printed: historical flow does not
+            // include our order's demand for liquidity.
+            let amount = amount.min(order.remaining).min(if order.buy { amount } else { self.quantity });
+            self.fill(at, order.buy, amount, order.price, false, order.uncertain, m);
+            order.remaining -= amount;
+            if order.remaining < 1e-10 {
+                return;
+            }
+        }
+        self.order = Some(order);
+    }
+}
+
+/// Replay a tape through one market and its accounts.
+pub fn run(market: &mut Market, accounts: &mut [Account], tape: &Tape) {
+    for event in &tape.events {
+        for account in accounts.iter_mut() {
+            account.drain(event.at_ns, market);
+            account.handle(event, market, tape);
+        }
+        market.apply(event, tape);
+    }
+}

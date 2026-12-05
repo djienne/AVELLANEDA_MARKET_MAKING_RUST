@@ -43,6 +43,10 @@ pub struct Params {
     pub data_valid: bool,
     #[serde(default)]
     pub reasons: Vec<String>,
+    /// Research mode: fitted on the observed windows of a day with capture gaps. The 90 %
+    /// coverage gates are replaced by six observed hours, and a replay must opt in.
+    #[serde(default)]
+    pub research_observed_windows: bool,
     pub gamma_usdc: f64,
     #[serde(with = "iso")]
     pub data_start: i64,
@@ -79,7 +83,8 @@ pub struct Inputs<'a> {
 /// Estimate from a trailing 24-h window ending at `asof_ns`, using only observations
 /// available by then. Soft failures are listed in `reasons` (`data_valid` false);
 /// an unusable input is an error. Either way no entry may use the result.
-pub fn estimate(pair: &str, inputs: &Inputs, asof_ns: i64, stake: f64) -> Result<Params> {
+/// `gap_aware` is the research mode described on `Params::research_observed_windows`.
+pub fn estimate(pair: &str, inputs: &Inputs, asof_ns: i64, stake: f64, gap_aware: bool) -> Result<Params> {
     let start = asof_ns - DAY;
     let quotes = quotes(inputs.tops, start, asof_ns);
     let (first, last) = (quotes.first().context("No current book observations")?, quotes[quotes.len() - 1]);
@@ -99,8 +104,11 @@ pub fn estimate(pair: &str, inputs: &Inputs, asof_ns: i64, stake: f64) -> Result
     let mid5 = mid_grid(&quotes, ceil_to(data_start, sample), grid_end, sample).mid;
     let observed = mid5.iter().filter(|m| !m.is_nan()).count();
     let coverage = if mid5.is_empty() { 0.0 } else { observed as f64 / mid5.len() as f64 };
-    if coverage < MIN_COVERAGE {
+    if !gap_aware && coverage < MIN_COVERAGE {
         reasons.push("Book coverage below 90%".to_string());
+    }
+    if gap_aware && (observed as i64 * SAMPLE_SECONDS) < 6 * 3600 {
+        reasons.push("Need six hours of observed prices".to_string());
     }
 
     let market = inputs.market;
@@ -118,8 +126,11 @@ pub fn estimate(pair: &str, inputs: &Inputs, asof_ns: i64, stake: f64) -> Result
     let width = STEP * SECOND;
     let seconds = mid_grid(&quotes, ceil_to(data_start, width), floor_to(data_end, width), SECOND);
     let windows = window_depths(&seconds, &trades, data_start, data_end, quantity, STEP)?;
-    if windows.coverage < MIN_COVERAGE {
+    if !gap_aware && windows.coverage < MIN_COVERAGE {
         reasons.push("Quote exposure coverage below 90%".to_string());
+    }
+    if gap_aware && (windows.start_ns.len() as i64 * STEP) < 6 * 3600 {
+        reasons.push("Need six hours of complete observed quote windows".to_string());
     }
     let tick = tick_size(last.mid, market.sz_decimals)?;
     let side = |depths: &[f64], sign| estimate_intensity(depths, &windows.mid_move, tick, STEP as f64, quantity, sign);
@@ -130,7 +141,8 @@ pub fn estimate(pair: &str, inputs: &Inputs, asof_ns: i64, stake: f64) -> Result
     let funding_rate = context.funding.filter(|f| f.is_finite()).context("Invalid funding rate")?;
 
     let params = Params {
-        pair: pair.to_string(), timestamp: asof_ns, data_valid: reasons.is_empty(), reasons, gamma_usdc: GAMMA_USDC,
+        pair: pair.to_string(), timestamp: asof_ns, data_valid: reasons.is_empty(), reasons,
+        research_observed_windows: gap_aware, gamma_usdc: GAMMA_USDC,
         data_start, data_end, trade_data_end, expires_at: grid_end.min(trade_data_end) + 30 * MINUTE,
         rejected_clocks: RejectedClocks { orderbooks: quotes.iter().filter(|q| !q.clock_valid).count(),
                                           trades: trades.iter().filter(|t| !t.clock_valid).count() },
@@ -139,7 +151,7 @@ pub fn estimate(pair: &str, inputs: &Inputs, asof_ns: i64, stake: f64) -> Result
         market: market.clone(), reference_mid: last.mid, quantity, volatility, intensity, funding_rate,
     };
     if params.data_valid {
-        validate(&params, pair, asof_ns)?;
+        validate(&params, pair, asof_ns, gap_aware)?;
     }
     Ok(params)
 }
@@ -150,7 +162,7 @@ pub fn estimate_hub(hub: &Hub, coin: &str, asof_ns: i64, stake: f64) -> Result<P
     let tops: Vec<Top> = hub.books(coin, start_ms, end_ms)?.iter().map(Top::from).collect();
     let inputs = Inputs { tops: &tops, trades: &hub.trades(coin, start_ms, end_ms)?,
                           contexts: &hub.contexts(coin, end_ms - 600_000, end_ms)?, market: &hub.market(coin, asof_ns)? };
-    estimate(&format!("{coin}/USDC:USDC"), &inputs, asof_ns, stake)
+    estimate(&format!("{coin}/USDC:USDC"), &inputs, asof_ns, stake, false)
 }
 
 fn number(value: f64, name: &str, strict: bool) -> Result<f64> {
@@ -159,17 +171,19 @@ fn number(value: f64, name: &str, strict: bool) -> Result<f64> {
 }
 
 /// Every gate a parameter set must pass before it may drive a decision at `now_ns`.
-pub fn validate(p: &Params, pair: &str, now_ns: i64) -> Result<()> {
+pub fn validate(p: &Params, pair: &str, now_ns: i64, gap_aware: bool) -> Result<()> {
     ensure!(p.pair == pair, "Wrong parameter market");
     if !p.data_valid {
         bail!("{}", if p.reasons.is_empty() { "Data/model invalid".to_string() } else { p.reasons.join("; ") });
     }
+    ensure!(gap_aware || !p.research_observed_windows, "Gap-aware research parameters require explicit opt-in");
     let (start, end, calculated, expires, trades_end) = (p.data_start, p.data_end, p.timestamp, p.expires_at, p.trade_data_end);
     ensure!(start < end && end <= calculated && calculated <= now_ns + SECOND, "Invalid parameter chronology");
     ensure!(start <= trades_end && trades_end <= calculated, "Invalid trade chronology");
     ensure!(now_ns <= expires && expires <= end.min(trades_end) + 30 * MINUTE && expires > calculated, "Expired parameters");
     let coverage = number(p.coverage, "coverage", false)?;
-    ensure!(coverage <= 1.0 && end - start >= 6 * HOUR && coverage >= MIN_COVERAGE, "Insufficient data coverage");
+    ensure!(coverage <= 1.0 && end - start >= 6 * HOUR && (gap_aware || coverage >= MIN_COVERAGE), "Insufficient data coverage");
+    ensure!(!gap_aware || p.observed_price_seconds.min(p.observed_exposure_seconds) >= 6 * 3600, "Need six observed hours for gap-aware research");
     let market = &p.market;
     ensure!(market.symbol == pair && market.sz_decimals <= 6, "Invalid market precision");
     for (value, name) in [(market.maker_fee, "maker_fee"), (market.taker_fee, "taker_fee"),

@@ -7,5 +7,6 @@ pub mod data;
 pub mod hl;
 pub mod model;
 pub mod run;
+pub mod sim;
 pub mod store;
 pub mod time;
