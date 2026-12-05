@@ -85,6 +85,13 @@ pub struct Inputs<'a> {
 /// an unusable input is an error. Either way no entry may use the result.
 /// `gap_aware` is the research mode described on `Params::research_observed_windows`.
 pub fn estimate(pair: &str, inputs: &Inputs, asof_ns: i64, stake: f64, gap_aware: bool) -> Result<Params> {
+    estimate_variants(pair, inputs, asof_ns, stake, gap_aware, &[STEP])?.remove(0)
+}
+
+/// `estimate` once per markout horizon: the seconds after a fill at which its value is
+/// marked (15 = the next decision, the reference). Everything else is shared. The outer
+/// error is a failure common to all; a horizon can also fail alone.
+pub fn estimate_variants(pair: &str, inputs: &Inputs, asof_ns: i64, stake: f64, gap_aware: bool, horizons: &[i64]) -> Result<Vec<Result<Params>>> {
     let start = asof_ns - DAY;
     let quotes = quotes(inputs.tops, start, asof_ns);
     let (first, last) = (quotes.first().context("No current book observations")?, quotes[quotes.len() - 1]);
@@ -133,27 +140,36 @@ pub fn estimate(pair: &str, inputs: &Inputs, asof_ns: i64, stake: f64, gap_aware
         reasons.push("Need six hours of complete observed quote windows".to_string());
     }
     let tick = tick_size(last.mid, market.sz_decimals)?;
-    let side = |depths: &[f64], sign| estimate_intensity(depths, &windows.mid_move, tick, STEP as f64, quantity, sign);
-    let intensity = Sides { bid: side(&windows.bid_depth, 1.0)?, ask: side(&windows.ask_depth, -1.0)? };
-
     let context = inputs.contexts.iter().filter(|c| (asof_ns - 10 * MINUTE..=asof_ns).contains(&c.received_ns))
         .max_by_key(|c| c.received_ns).context("No recent funding context")?;
     let funding_rate = context.funding.filter(|f| f.is_finite()).context("Invalid funding rate")?;
+    let rejected_clocks = RejectedClocks { orderbooks: quotes.iter().filter(|q| !q.clock_valid).count(),
+                                           trades: trades.iter().filter(|t| !t.clock_valid).count() };
 
-    let params = Params {
-        pair: pair.to_string(), timestamp: asof_ns, data_valid: reasons.is_empty(), reasons,
-        research_observed_windows: gap_aware, gamma_usdc: GAMMA_USDC,
-        data_start, data_end, trade_data_end, expires_at: grid_end.min(trade_data_end) + 30 * MINUTE,
-        rejected_clocks: RejectedClocks { orderbooks: quotes.iter().filter(|q| !q.clock_valid).count(),
-                                          trades: trades.iter().filter(|t| !t.clock_valid).count() },
-        coverage, observed_price_seconds: observed as i64 * SAMPLE_SECONDS,
-        intensity_coverage: windows.coverage, observed_exposure_seconds: windows.start_ns.len() as i64 * STEP,
-        market: market.clone(), reference_mid: last.mid, quantity, volatility, intensity, funding_rate,
-    };
-    if params.data_valid {
-        validate(&params, pair, asof_ns, gap_aware)?;
-    }
-    Ok(params)
+    Ok(horizons.iter().map(|&horizon| {
+        // Mid change from the window start to `horizon` seconds later; unobserved = NaN.
+        let moves: Vec<f64> = if horizon == STEP { windows.mid_move.clone() } else {
+            windows.start_ns.iter().zip(&windows.mid).map(|(t, mid)| seconds.at(t + horizon * SECOND) - mid).collect()
+        };
+        let side = |depths: &[f64], sign| {
+            let mut model = estimate_intensity(depths, &moves, tick, STEP as f64, quantity, sign)?;
+            model.markout.horizon_seconds = horizon;
+            anyhow::Ok(model)
+        };
+        let params = Params {
+            pair: pair.to_string(), timestamp: asof_ns, data_valid: reasons.is_empty(), reasons: reasons.clone(),
+            research_observed_windows: gap_aware, gamma_usdc: GAMMA_USDC,
+            data_start, data_end, trade_data_end, expires_at: grid_end.min(trade_data_end) + 30 * MINUTE,
+            rejected_clocks: rejected_clocks.clone(), coverage, observed_price_seconds: observed as i64 * SAMPLE_SECONDS,
+            intensity_coverage: windows.coverage, observed_exposure_seconds: windows.start_ns.len() as i64 * STEP,
+            market: market.clone(), reference_mid: last.mid, quantity, volatility: volatility.clone(),
+            intensity: Sides { bid: side(&windows.bid_depth, 1.0)?, ask: side(&windows.ask_depth, -1.0)? }, funding_rate,
+        };
+        if params.data_valid {
+            validate(&params, pair, asof_ns, gap_aware)?;
+        }
+        Ok(params)
+    }).collect())
 }
 
 /// `estimate` on the hub archive: the 24 h before `asof_ns`.

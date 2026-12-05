@@ -92,7 +92,7 @@ fn check(coin: &str) -> usize {
     let schedule: Vec<Option<Arc<Params>>> = fx.schedule.iter().cloned().map(params).collect();
     let published: Vec<i64> = fx.published.iter().map(|t| parse_iso(t).unwrap()).collect();
     let span = Span { start_ns: start, end_ns: end, seed: true, terminal: true, funding: FundingSource::Settled(&funding),
-                      previous_book_ns: None, reference_clock: true };
+                      previous_book_ns: None, reference: true };
     let tape = prepare(&books, &trades, vec![schedule], &published, &span);
     let mut total = 0;
     for cell in &fx.cells {

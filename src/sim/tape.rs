@@ -68,17 +68,24 @@ pub enum FundingSource<'a> {
 pub struct Span<'a> {
     pub start_ns: i64,
     pub end_ns: i64,
-    /// Start flat on an empty tape: books from the 2 s before `start_ns` are replayed at it.
+    /// Start on an empty market: books from the 2 s before `start_ns` are replayed at it.
     pub seed: bool,
     /// Liquidate at `end_ns`.
     pub terminal: bool,
     pub funding: FundingSource<'a>,
     /// Exchange time of the book in force when the span starts, if any.
     pub previous_book_ns: Option<i64>,
-    /// Judge book gaps on the Python reference's float-second clock, for parity tests.
-    /// Two books exactly 2.000 s apart can then count as a gap, by rounding alone.
-    pub reference_clock: bool,
+    /// The Python reference's conventions, for parity tests: the span is closed at its end,
+    /// only rows available by then exist, nothing is ever late, and book gaps are judged
+    /// on a float-second clock. Otherwise the span is half-open, so consecutive spans
+    /// tile time, and the lateness rule below applies.
+    pub reference: bool,
 }
+
+/// An observation received more than this after its exchange time takes effect at its
+/// receipt instead. A follower that waits this long past a span's end has therefore seen
+/// everything the span contains, and builds the same tape as a later batch run.
+pub const LATE: i64 = 2 * SECOND;
 
 /// Market state shared by every account of one coin.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -114,44 +121,54 @@ impl Market {
     }
 }
 
-/// Build the tape of `[span.start_ns, span.end_ns]`. `books` and `trades` are archive rows
-/// in any order and may extend beyond the span; `published_ns[i]` is when entry `i` of the
-/// schedules becomes usable.
+/// Build the tape of a span. `books` and `trades` are archive rows in any order and may
+/// extend beyond the span; `published_ns[i]` is when entry `i` of the schedules becomes
+/// usable. The tape of a long span equals the concatenated tapes of its pieces.
 pub fn prepare(books: &[Book], trades: &[Trade], schedules: Vec<Schedule>, published_ns: &[i64], span: &Span) -> Tape {
-    let (start, end) = (span.start_ns, span.end_ns);
+    let (start, end, reference) = (span.start_ns, span.end_ns, span.reference);
     let mut tape = Tape { schedules, ..Tape::default() };
     let mut keyed: Vec<(i64, bool, Kind)> = Vec::new();
-    let mut push = |at: i64, kind: Kind| if (start..=end).contains(&at) {
+    let within = |at: i64| at >= start && (at < end || (reference && at == end));
+    let effective = |event: i64, received: i64| if !reference && received - event > LATE { received } else { event };
+    let mut push = |at: i64, kind: Kind| if within(at) || kind == Kind::Terminal {
         keyed.push((at, !matches!(kind, Kind::Trade { .. }), kind));
     };
 
     let from = if span.seed { start - 2 * SECOND } else { start };
     let mut rows: Vec<(i64, i64, i64, bool, &Book)> = books.iter().filter_map(|book| {
         let (event, available, valid) = clocks(book.exchange_ms, book.received_ns);
-        ((from..=end).contains(&event) && available <= end).then_some((event, book.received_ns, available, valid, book))
+        (!reference || ((from..=end).contains(&event) && available <= end)).then_some((event, book.received_ns, available, valid, book))
     }).collect();
     rows.sort_by_key(|row| (row.0, row.1));
     rows.dedup_by_key(|row| (row.0, row.1));
     for row in rows.iter().filter(|row| !row.3) {
         push(row.1, Kind::UncertainClock { until_ns: row.1 + UNCERTAIN });
     }
-    for (event, _, available, _, book) in rows.into_iter().filter(|row| row.3) {
-        let index = tape.books.len() as u32;
-        tape.books.push(*book);
-        push(event.max(start), Kind::Book { index, gap: false });
-        push(available.max(start), Kind::ReceivedBook(index));
+    for (event, received, available, _, book) in rows.into_iter().filter(|row| row.3) {
+        let (at, seen) = (effective(event, received), available);
+        let (physical, visible) = (at >= from && within(at.max(start)), seen >= from && within(seen.max(start)));
+        if physical || visible {
+            let index = tape.books.len() as u32;
+            tape.books.push(*book);
+            if physical {
+                push(at.max(start), Kind::Book { index, gap: false });
+            }
+            if visible {
+                push(seen.max(start), Kind::ReceivedBook(index));
+            }
+        }
     }
-    let prints = trade_obs(trades, start, end);
+    let prints = if reference { trade_obs(trades, start, end) } else { trade_obs(trades, i64::MIN, i64::MAX) };
     for print in prints.iter().filter(|t| !t.clock_valid) {
         push(print.received_ns, Kind::UncertainClock { until_ns: print.received_ns + UNCERTAIN });
     }
     for print in prints.iter().filter(|t| t.clock_valid) {
-        push(print.event_ns, Kind::Trade { buy: print.buy, px: print.px, sz: print.sz });
+        push(effective(print.event_ns, print.received_ns), Kind::Trade { buy: print.buy, px: print.px, sz: print.sz });
     }
     let mut order: Vec<usize> = (0..published_ns.len()).collect();
     order.sort_by_key(|i| published_ns[*i]);
     for i in order {
-        push(published_ns[i].max(start), Kind::Params(i as u32));
+        push(if reference { published_ns[i].max(start) } else { published_ns[i] }, Kind::Params(i as u32));
     }
     let hours = (0..).map(|i| ceil_to(start, HOUR) + i * HOUR).take_while(|hour| *hour <= end);
     match &span.funding {
@@ -177,7 +194,7 @@ pub fn prepare(books: &[Book], trades: &[Trade], schedules: Vec<Schedule>, publi
                 .and_then(|c| Some(Kind::Funding { rate: c.funding?, mark: Some(c.oracle?) })).unwrap_or(Kind::MissingFunding));
         },
     }
-    for at in (0..).map(|i| start + i * STEP * SECOND).take_while(|at| *at < end) {
+    for at in (0..).map(|i| ceil_to(start, STEP * SECOND) + i * STEP * SECOND).take_while(|at| *at < end) {
         push(at, Kind::Loop);
     }
     if span.terminal {
@@ -189,7 +206,7 @@ pub fn prepare(books: &[Book], trades: &[Trade], schedules: Vec<Schedule>, publi
     let mut previous = span.previous_book_ns;
     for event in &mut tape.events {
         if let Kind::Book { index, gap } = &mut event.kind {
-            *gap = previous.is_some_and(|before| if span.reference_clock {
+            *gap = previous.is_some_and(|before| if reference {
                 seconds(event.at_ns) - seconds(before) * 1000.0 / 1000.0 > 2.0
             } else {
                 event.at_ns - before > MAX_AGE
@@ -198,4 +215,49 @@ pub fn prepare(books: &[Book], trades: &[Trade], schedules: Vec<Schedule>, publi
         }
     }
     tape
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::hub::Side;
+
+    fn book(event_ms: i64, received_ns: i64) -> Book {
+        let side = |px: f64| Side { n: 1, px: [px, 0.0, 0.0, 0.0, 0.0], sz: [1.0, 0.0, 0.0, 0.0, 0.0] };
+        Book { exchange_ms: Some(event_ms), received_ns, bids: side(99.0), asks: side(101.0) }
+    }
+
+    /// A long span and its pieces give the same events: what lets a follower that advances
+    /// minute by minute reproduce a batch backtest.
+    #[test]
+    fn tape_of_a_span_equals_its_pieces() {
+        let ms = 1_000_000;
+        // On time, received in the next piece, late (takes effect at receipt), and clock-rejected.
+        let books = [book(10_000, 10_100 * ms), book(29_900, 30_050 * ms), book(31_000, 40_000 * ms), book(50_000, 45_000 * ms),
+                     book(59_999, 60_001 * ms)];
+        let trades = [Trade { exchange_ms: 29_950, received_ns: 30_010 * ms, buy: true, px: 100.0, sz: 1.0, tid: 1 },
+                      Trade { exchange_ms: 20_000, received_ns: 44_000 * ms, buy: false, px: 100.0, sz: 2.0, tid: 2 }];
+        let span = |start: i64, end: i64, previous| Span { start_ns: start * SECOND, end_ns: end * SECOND, seed: false, terminal: false,
+                                                           funding: FundingSource::Context(&[]), previous_book_ns: previous, reference: false };
+        let events = |tape: &Tape| tape.events.iter().map(|e| (e.at_ns, match e.kind {
+            Kind::Book { index, gap } => format!("book {:?} gap {gap}", tape.books[index as usize].exchange_ms),
+            Kind::ReceivedBook(index) => format!("received {:?}", tape.books[index as usize].exchange_ms),
+            other => format!("{other:?}"),
+        })).collect::<Vec<_>>();
+        let whole = events(&prepare(&books, &trades, vec![], &[], &span(0, 90, None)));
+        let mut pieces = Vec::new();
+        let mut previous = None;
+        for (start, end) in [(0, 30), (30, 60), (60, 90)] {
+            let tape = prepare(&books, &trades, vec![], &[], &span(start, end, previous));
+            previous = tape.events.iter().rev().find_map(|e| match e.kind { Kind::Book { index, .. } => tape.books[index as usize].exchange_ms, _ => None })
+                .map(|ms| ms * 1_000_000).or(previous);
+            pieces.extend(events(&tape));
+        }
+        assert_eq!(whole, pieces);
+        // The late book acts when received; the late print too; the future-stamped book is rejected.
+        assert!(whole.contains(&(40_000 * ms, "book Some(31000) gap true".into())));
+        assert!(whole.iter().any(|(at, kind)| *at == 44_000 * ms && kind.starts_with("Trade")));
+        assert!(whole.iter().any(|(at, kind)| *at == 45_000 * ms && kind.starts_with("UncertainClock")));
+        assert!(!whole.iter().any(|(_, kind)| kind.contains("Some(50000)")));
+    }
 }
