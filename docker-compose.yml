@@ -18,6 +18,10 @@ x-app: &app
   init: true
   restart: unless-stopped
   stop_grace_period: 30s
+  # root, although the image defaults to an unprivileged user: ./runtime is shared with
+  # the research container (compose.research.yml), which runs as root, and on this
+  # Windows bind mount a second user cannot write what the first one created.
+  user: "0:0"
   environment:
     AVMM_HUB: /hub,/preserved
     AVMM_OBS: /data/obs

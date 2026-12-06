@@ -36,6 +36,7 @@ pub fn write(path: &Path, batch: &RecordBatch, delta: &[&str], notes: &[(&str, S
     let mut file = File::create(&partial)?;
     file.write_all(&writer.into_inner()?)?;
     file.sync_all()?;
+    drop(file); // closed before the rename: on the mount a file renamed while open is then not found under its new name
     std::fs::rename(&partial, path)?;
     // The Docker Desktop bind mount once reported a just-renamed file as missing.
     ensure!(path.is_file(), "{} missing after rename", path.display());
