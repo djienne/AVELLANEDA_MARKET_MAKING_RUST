@@ -70,6 +70,7 @@ services:
     deploy:
       resources:
         limits:
+          cpus: '0.1'  # set by the workspace's cpu_limits.bat, not by hand
           memory: 1G
 
   avmm-screen:
