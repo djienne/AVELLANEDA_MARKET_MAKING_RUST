@@ -167,6 +167,10 @@ pub struct Day {
     /// The day's two best round trips: an edge should survive without its best trips.
     #[serde(default)]
     pub best_trips: Vec<f64>,
+    /// Share of the day's decision instants at which the coin had a current book. A day
+    /// the capture was down is a day of zero P&L that observed nothing.
+    #[serde(default)]
+    pub observed: f64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -196,6 +200,9 @@ pub struct CoinState {
     /// Tape events so far, and how many took effect late (see `sim::tape::LATE`).
     pub events: u64,
     pub late: u64,
+    /// Decision instants of the open day, and how many had a current book.
+    #[serde(default)]
+    pub instants: (u32, u32),
 }
 
 /// Archive rows in memory: 24 h of tops and trades for refits, a short tail of full books.
@@ -266,7 +273,7 @@ impl CoinRun {
     pub fn new(spec: &Spec, coin: &str, start_ns: i64) -> Self {
         let mut state = CoinState { coin: coin.into(), cursor_ns: start_ns, market: Market::new(&format!("{coin}/USDC:USDC"), spec.horizons().len()),
                                     accounts: Vec::new(), slots: Vec::new(), sigma_ref: None, maker_fee: None, sigma_day_ns: i64::MIN,
-                                    refits: vec![None; spec.horizons().len()], events: 0, late: 0 };
+                                    refits: vec![None; spec.horizons().len()], events: 0, late: 0, instants: (0, 0) };
         for (c, cell) in spec.cells.iter().enumerate() {
             for (s, scenario) in spec.scenarios.iter().enumerate() {
                 state.accounts.push(Account::new(spec.config(coin, cell, scenario)));
@@ -397,8 +404,13 @@ impl CoinRun {
                           funding: FundingSource::Context(&window.contexts), reference: false,
                           previous_book_ns: state.market.physical.and_then(|b| b.exchange_ms).map(|ms| ms * 1_000_000) };
         let tape = prepare(&window.books, &window.trades[recent..], schedules, &published, &span);
-        run(&mut state.market, &mut state.accounts, &tape);
+        let (instants, seen) = run(&mut state.market, &mut state.accounts, &tape);
         (state.cursor_ns, state.events, state.late) = (end, state.events + tape.events.len() as u64, state.late + tape.late as u64);
+        state.instants = (state.instants.0 + instants, state.instants.1 + seen);
+        let observed = f64::from(state.instants.1) / f64::from(state.instants.0.max(1));
+        if end % DAY == 0 {
+            state.instants = (0, 0);
+        }
 
         let coin = &state.coin;
         for (account, slot) in state.accounts.iter_mut().zip(&mut state.slots) {
@@ -432,7 +444,7 @@ impl CoinRun {
             }
             if end % DAY == 0 {
                 // A day an account could not trade (stopped earlier, or paused) is not an observation of its rule.
-                let day = std::mem::replace(&mut slot.today, Day { day_ns: end, ..Day::default() });
+                let day = Day { observed, ..std::mem::replace(&mut slot.today, Day { day_ns: end, ..Day::default() }) };
                 if day.fills > 0 || !(account.paused || account.trial.stopped.is_some()) {
                     slot.history.push(day);
                 }

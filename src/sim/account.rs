@@ -181,7 +181,6 @@ pub struct Account {
     /// Orders sent and not yet filled or cancelled: one, or a bid and an ask while a
     /// two-sided account is flat.
     quotes: Vec<Order>,
-    orders: u64,
     /// Our own pending events, in the order they were scheduled.
     pending: Vec<(i64, Dynamic)>,
     pending_cancel: bool,
@@ -256,7 +255,7 @@ fn requeue(order: &mut Order, queue: Queue, book: &Book) {
 
 impl Account {
     pub fn new(cfg: Config) -> Self {
-        Self { cfg, cash: 0.0, quantity: 0.0, fees: 0.0, funding_paid: 0.0, quotes: Vec::new(), orders: 0, pending: Vec::new(),
+        Self { cfg, cash: 0.0, quantity: 0.0, fees: 0.0, funding_paid: 0.0, quotes: Vec::new(), pending: Vec::new(),
                pending_cancel: false, first_fill: None, cycle_cash: 0.0, cycle_notional: 0.0, cooldown_ns: 0, closed_pending: false,
                cycle_uncertain: false, force_gap_exit: false, trial: Trial::default(), paused: false, rng: cfg.seed, fills: Vec::new(),
                cycles: Vec::new(), errors: BTreeSet::new(), gap_events: 0, liquidation_pnl: None, peak_pnl: 0.0, max_drawdown: 0.0,
@@ -451,11 +450,10 @@ impl Account {
         // A bid and an ask leave in one request: one latency for both.
         let effective = at + self.latency();
         for (buy, price, remaining, passive) in plans {
-            self.orders += 1;
             self.placed += 1;
-            self.quotes.push(Order { id: self.orders, buy, price, remaining, active: false, since_ns: 0, ahead: None, uncertain: false,
+            self.quotes.push(Order { id: self.placed, buy, price, remaining, active: false, since_ns: 0, ahead: None, uncertain: false,
                                      passive, level: 0.0, printed: 0.0 });
-            self.pending.push((effective, Dynamic::Activate(self.orders)));
+            self.pending.push((effective, Dynamic::Activate(self.placed)));
         }
     }
 
@@ -618,7 +616,9 @@ impl Account {
 /// accounts of one cell under different scenarios solve the same problem; if that gets
 /// too slow, share those decisions per instant, keyed by policy, variant, quantity and
 /// remaining time.
-pub fn run(market: &mut Market, accounts: &mut [Account], tape: &Tape) {
+/// Returns the tape's decision instants and how many of them had a current book: the
+/// share of the span the market was observed.
+pub fn run(market: &mut Market, accounts: &mut [Account], tape: &Tape) -> (u32, u32) {
     let (start, size) = (&*market, accounts.len().div_ceil(rayon::current_num_threads()).max(1));
     accounts.par_chunks_mut(size).for_each(|group| {
         let mut market = start.clone();
@@ -630,9 +630,15 @@ pub fn run(market: &mut Market, accounts: &mut [Account], tape: &Tape) {
             market.apply(event, tape);
         }
     });
+    let (mut instants, mut seen) = (0, 0);
     for event in &tape.events {
+        if matches!(event.kind, Kind::Loop) {
+            instants += 1;
+            seen += u32::from(fresh(market.physical.as_ref(), event.at_ns).is_some());
+        }
         market.apply(event, tape);
     }
+    (instants, seen)
 }
 
 #[cfg(test)]

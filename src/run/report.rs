@@ -23,6 +23,9 @@ pub const JUDGE: &str = "pessimistic_windows";
 /// A candidate needs this many days and round trips (the frozen-rule protocol).
 const MIN_DAYS: usize = 14;
 const MIN_TRIPS: u32 = 100;
+/// A day counts towards those days when the coin had a current book at this share of its
+/// decision instants. Darker days keep their P&L in the statistics (it leans to zero).
+const MIN_OBSERVED: f64 = 0.9;
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Line {
@@ -46,6 +49,8 @@ pub struct Line {
     /// Complete days after the grid's creation day (the forward test), their mean P&L and
     /// its one-sided lower bound at 5 % over all coin x cell lines.
     pub forward_days: usize,
+    /// Those of them on which the market was observed (`MIN_OBSERVED`).
+    pub forward_observed_days: usize,
     pub forward_mean_daily: f64,
     pub forward_lower_daily: Option<f64>,
     pub fees: f64,
@@ -103,8 +108,9 @@ pub fn lines(spec: &Spec, coins: &[CoinState]) -> Vec<Line> {
             let (forward_mean, forward_half) = daily(&forward.iter().map(|d| d.pnl).collect::<Vec<_>>(), 0.05 / family);
             let forward_lower = forward_half.map(|h| forward_mean - h);
             // Trips a capture gap touched are not evidence: they count neither towards the number nor alone.
+            let observed_days = forward.iter().filter(|d| d.observed >= MIN_OBSERVED).count();
             let candidate = spec.scenarios[slot.scenario].name == judge(spec)
-                && forward.len() >= MIN_DAYS && forward.iter().map(|d| d.observable_trips).sum::<u32>() >= MIN_TRIPS
+                && observed_days >= MIN_DAYS && forward.iter().map(|d| d.observable_trips).sum::<u32>() >= MIN_TRIPS
                 && forward_lower.is_some_and(|lower| lower > 0.0)
                 && forward.iter().map(|d| d.pnl).sum::<f64>() - best_two(&forward) > 0.0
                 && forward.iter().map(|d| d.observable_pnl).sum::<f64>() > 0.0;
@@ -120,7 +126,7 @@ pub fn lines(spec: &Spec, coins: &[CoinState]) -> Vec<Line> {
                 days, trips, trips_per_day, net, observable_net: all.iter().map(|d| d.observable_pnl).sum(),
                 bp_per_trip: if trips > 0 { net / f64::from(trips) / spec.stake * 1e4 } else { 0.0 },
                 mean_daily: mean, lower_daily: half.map(|h| mean - h), upper_daily: half.map(|h| mean + h), net_without_best_two: net - best_two(&all),
-                forward_days: forward.len(), forward_mean_daily: forward_mean, forward_lower_daily: forward_lower,
+                forward_days: forward.len(), forward_observed_days: observed_days, forward_mean_daily: forward_mean, forward_lower_daily: forward_lower,
                 fees: account.fees, funding: account.funding_paid, maker_share: if fills > 0 { f64::from(maker) / f64::from(fills) } else { 0.0 },
                 max_drawdown: account.max_drawdown, stopped: account.trial.stopped.clone(), verdict,
             });
@@ -199,7 +205,11 @@ pub fn text(spec: &Spec, coins: &[CoinState], status: &Status, now_ns: i64) -> S
         out += &format!("  - {note}\n");
     }
     for state in coins {
-        out += &format!("\n{}   through {}   {} of {} events late\n", state.coin, format_iso(state.cursor_ns), state.late, state.events);
+        // The same for every account of the coin: the share of each closed day with a current book.
+        let observed: std::collections::BTreeMap<i64, f64> = state.slots.iter().flat_map(|slot| &slot.history).map(|day| (day.day_ns, day.observed)).collect();
+        out += &format!("\n{}   through {}   {} of {} events late   market observed: {} of {} days under {:.0} %{}\n", state.coin, format_iso(state.cursor_ns),
+                        state.late, state.events, observed.values().filter(|share| **share < MIN_OBSERVED).count(), observed.len(), MIN_OBSERVED * 100.0,
+                        observed.values().next_back().map_or(String::new(), |share| format!(", the last one {:.1} %", share * 100.0)));
         if let Some(refit) = state.refits.first().and_then(Option::as_ref).filter(|r| r["valid"] == true) {
             let number = |key: &str| refit[key].as_f64().unwrap_or(f64::NAN);
             out += &format!("  scale: sigma {:.2} %/day (7-day reference {}), tick {:.2} bp, fills per 15 s at the touch {:.2} bid / {:.2} ask, decay per tick {:.3} / {:.3},\n         \
@@ -224,7 +234,7 @@ pub fn text(spec: &Spec, coins: &[CoinState], status: &Status, now_ns: i64) -> S
     out += &format!("\nJudged under {judge}. USDC/day and low 95% describe every complete UTC day (accounts are flat at 00:00);\n\
                      days an account was stopped or had no gamma are not counted. forward/day and fwd low use only days after the day the grid was\n\
                      created; fwd low is a one-sided bound at 5 % over all {} coin x cell lines together.\n\
-                     candidate = under the judging scenario, on forward days alone: {MIN_DAYS}+ days, {MIN_TRIPS}+ round trips no capture gap touched,\n\
+                     candidate = under the judging scenario, on forward days alone: {MIN_DAYS}+ observed days, {MIN_TRIPS}+ round trips no capture gap touched,\n\
                      fwd low above 0, positive without the two best trips and on the untouched trips alone. It is a reason to freeze the rule and\n\
                      confirm it on later days, not to trade.\n\
                      abstains = under one round trip a day.\n", spec.coins.len() * spec.cells.len());
@@ -234,11 +244,11 @@ pub fn text(spec: &Spec, coins: &[CoinState], status: &Status, now_ns: i64) -> S
 pub fn csv(spec: &Spec, coins: &[CoinState]) -> String {
     let number = |value: Option<f64>| value.map_or(String::new(), |v| v.to_string());
     let mut out = "coin,cell,scenario,gamma_usdc,days,trips,trips_per_day,net,observable_net,bp_per_trip,mean_daily,lower_daily,upper_daily,\
-                   net_without_best_two,forward_days,forward_mean_daily,forward_lower_daily,fees,funding,maker_share,max_drawdown,stopped,verdict\n".to_string();
+                   net_without_best_two,forward_days,forward_observed_days,forward_mean_daily,forward_lower_daily,fees,funding,maker_share,max_drawdown,stopped,verdict\n".to_string();
     for l in lines(spec, coins) {
-        out += &format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", l.coin, l.cell, l.scenario, number(l.gamma_usdc), l.days, l.trips,
+        out += &format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", l.coin, l.cell, l.scenario, number(l.gamma_usdc), l.days, l.trips,
                         l.trips_per_day, l.net, l.observable_net, l.bp_per_trip, l.mean_daily, number(l.lower_daily), number(l.upper_daily),
-                        l.net_without_best_two, l.forward_days, l.forward_mean_daily, number(l.forward_lower_daily), l.fees, l.funding, l.maker_share, l.max_drawdown,
+                        l.net_without_best_two, l.forward_days, l.forward_observed_days, l.forward_mean_daily, number(l.forward_lower_daily), l.fees, l.funding, l.maker_share, l.max_drawdown,
                         l.stopped.unwrap_or_default(), l.verdict);
     }
     out
