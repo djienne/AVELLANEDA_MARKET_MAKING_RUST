@@ -274,12 +274,15 @@ impl CoinRun {
 
     /// A new UTC day: fix the reference volatility and every rho cell's gamma. A rho cell
     /// without both sits the day out rather than trade at some other gamma under its name.
-    fn new_day(&mut self, hub: &Hub, store: &ObsStore, spec: &Spec, day_ns: i64, lines: &mut Lines) {
+    /// A day the archive lacks is skipped; a failed read is an error, before anything changes.
+    fn new_day(&mut self, hub: &Hub, store: &ObsStore, spec: &Spec, day_ns: i64, lines: &mut Lines) -> Result<()> {
         let state = &mut self.state;
-        let sigmas: Vec<f64> = (1..=SIGMA_DAYS).filter_map(|back| realized_sigma(&store.day(hub, &state.coin, day_ns - back * DAY).ok()?.mid)).collect();
-        state.sigma_ref = (sigmas.len() >= SIGMA_MIN_DAYS).then(|| median(sigmas));
-        state.maker_fee = hub.market(&state.coin, day_ns).ok().map(|market| market.maker_fee);
-        state.sigma_day_ns = day_ns;
+        let mut sigmas = Vec::new();
+        for back in 1..=SIGMA_DAYS {
+            sigmas.extend(store.day(hub, &state.coin, day_ns - back * DAY)?.and_then(|obs| realized_sigma(&obs.mid)));
+        }
+        let maker_fee = hub.market_known(&state.coin, day_ns)?.map(|market| market.maker_fee);
+        (state.sigma_ref, state.maker_fee, state.sigma_day_ns) = ((sigmas.len() >= SIGMA_MIN_DAYS).then(|| median(sigmas)), maker_fee, day_ns);
         for (account, slot) in state.accounts.iter_mut().zip(&state.slots) {
             let cell = &spec.cells[slot.cell];
             let Strategy::Model(policy) = &mut account.cfg.strategy else { continue };
@@ -297,6 +300,7 @@ impl CoinRun {
                                            "paused": account.paused, "sigma_ref": state.sigma_ref, "maker_fee": state.maker_fee}).to_string()));
             }
         }
+        Ok(())
     }
 
     /// Refits whose publication falls in `[from, to)`: one schedule per markout horizon.
@@ -373,7 +377,7 @@ impl CoinRun {
         let cursor = self.state.cursor_ns;
         self.window.ensure(hub, &self.state.coin, end + LATE, published_ns, cursor - TAIL)?;
         if self.state.sigma_day_ns != floor_to(cursor, DAY) {
-            self.new_day(hub, store, spec, floor_to(cursor, DAY), lines);
+            self.new_day(hub, store, spec, floor_to(cursor, DAY), lines)?;
         }
         let (schedules, published) = self.refit(hub, spec, cursor, end, lines)?;
         let (state, window) = (&mut self.state, &self.window);

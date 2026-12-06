@@ -35,13 +35,14 @@ impl ObsStore {
 
     /// The cached day, or observe it from the hub and cache it once it is complete
     /// (two hours after the day ends, when late receipts have been published).
-    pub fn day(&self, hub: &Hub, coin: &str, day_ns: i64) -> Result<DayObs> {
+    /// `None`: the archive has no such day.
+    pub fn day(&self, hub: &Hub, coin: &str, day_ns: i64) -> Result<Option<DayObs>> {
         if let Some(cached) = self.load(coin, day_ns)? {
-            return Ok(cached);
+            return Ok(Some(cached));
         }
         let obs = observe_day(hub, coin, day_ns)?;
-        if now_ns() >= day_ns + DAY + 2 * HOUR {
-            self.save(coin, &obs)?;
+        if let Some(obs) = obs.as_ref().filter(|_| now_ns() >= day_ns + DAY + 2 * HOUR) {
+            self.save(coin, obs)?;
         }
         Ok(obs)
     }

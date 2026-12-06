@@ -15,7 +15,7 @@
 //! Ceiling: public prints, not our queue position; exit fills are not tied to entries.
 use std::fmt::Write;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -111,11 +111,12 @@ fn clustered(values: &[f64], days: &[usize]) -> (f64, f64, usize) {
 /// `reference_grid` takes them from all days instead, as the saved Python screen did.
 pub fn screen(store: &ObsStore, hub: &Hub, coin: &str, days: &[i64], split_ns: i64, reference_grid: bool) -> Result<MarketScreen> {
     // Precision as of the last usable day (a cached day is read twice; that is cheap).
-    let Some(market) = days.iter().rev().find_map(|&day| store.day(hub, coin, day).ok()).map(|obs| obs.market) else { bail!("No usable day") };
+    let Some(market) = days.iter().rev().find_map(|&day| store.day(hub, coin, day).ok().flatten()).map(|obs| obs.market) else { bail!("No usable day") };
     let unit = 10f64.powf(-f64::from(market.sz_decimals));
     let label = |day: i64| format_iso(day)[..10].to_string();
     let reduced: Vec<_> = days.par_iter().map(|&day| {
-        let obs = store.day(hub, coin, day).map_err(|e| format!("{}: {e:#}", label(day)))?;
+        let obs = store.day(hub, coin, day).and_then(|obs| obs.context("No published books or trades in the day"))
+            .map_err(|e| format!("{}: {e:#}", label(day)))?;
         let end = day + DAY;
         let quantity = round_decimals((STAKE / obs.median_mid / unit).floor().max(1.0) * unit, market.sz_decimals);
         let grid = MidGrid { start_ns: day, step_ns: SECOND, mid: obs.mid };

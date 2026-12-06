@@ -2,7 +2,7 @@
 //! mid grid and the trades. Window statistics at any order size, window length or markout
 //! horizon follow from these, at a small fraction of the raw book data, so they can be
 //! kept after the hub's 90-day retention deletes the books.
-use anyhow::{ensure, Result};
+use anyhow::Result;
 
 use super::grid::{clocks, mid_grid, quotes, Top, TradeObs};
 use crate::data::hub::{Hub, Market};
@@ -32,16 +32,17 @@ pub fn median(mut values: Vec<f64>) -> f64 {
     }
 }
 
-/// Observe one day from the hub archive. A day without books or without any trade rows is
-/// an error: a missing day is absent, not zero activity.
-pub fn observe_day(hub: &Hub, coin: &str, day_ns: i64) -> Result<DayObs> {
+/// Observe one day from the hub archive. `None`: the archive has no books or no trade
+/// rows for it (a missing day is absent, not zero activity). An error is a failed read.
+pub fn observe_day(hub: &Hub, coin: &str, day_ns: i64) -> Result<Option<DayObs>> {
     let end = day_ns + DAY;
     let (start_ms, end_ms) = (day_ns / 1_000_000, end / 1_000_000);
     let tops: Vec<Top> = hub.books(coin, start_ms, end_ms)?.iter().map(Top::from).collect();
     let quotes = quotes(&tops, day_ns, end);
-    ensure!(!quotes.is_empty(), "No published books in the day");
     let raw = hub.trades(coin, start_ms, end_ms)?;
-    ensure!(!raw.is_empty(), "No published trades around the day");
+    if quotes.is_empty() || raw.is_empty() {
+        return Ok(None);
+    }
     let mut trades: Vec<TradeObs> = raw.iter().filter_map(|t| {
         let (event_ns, _, clock_valid) = clocks(Some(t.exchange_ms), t.received_ns);
         (day_ns..=end).contains(&event_ns)
@@ -50,12 +51,12 @@ pub fn observe_day(hub: &Hub, coin: &str, day_ns: i64) -> Result<DayObs> {
     trades.sort_by_key(|t| (t.event_ns, t.received_ns));
     // Definitions change rarely: fall back to the latest one if none was archived that day.
     let market = hub.market(coin, end).or_else(|_| hub.market(coin, crate::time::now_ns()))?;
-    Ok(DayObs {
+    Ok(Some(DayObs {
         day_ns, mid: mid_grid(&quotes, day_ns, end, SECOND).mid, trades, books: quotes.len(),
         median_mid: median(quotes.iter().map(|q| q.mid).collect()),
         median_half_spread_bp: median(quotes.iter().map(|q| 1e4 * q.spread / 2.0 / q.mid).collect()),
         market,
-    })
+    }))
 }
 
 #[cfg(test)]
