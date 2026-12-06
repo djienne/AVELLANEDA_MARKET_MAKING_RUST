@@ -243,7 +243,8 @@ fn requeue(order: &mut Order, queue: Queue, book: &Book) {
         (Some(ahead), Queue::PowerProb(n)) => {
             // The level shrank by more than the prints explain: someone cancelled.
             let cancelled = order.level - size - order.printed;
-            let behind = (order.level - ahead).max(0.0);
+            // Behind us at the last book; prints since then came off the front.
+            let behind = (order.level - order.printed - ahead).max(0.0);
             let share = if ahead > 0.0 { ahead.powf(n) / (ahead.powf(n) + behind.powf(n)) } else { 0.0 };
             let ahead = if cancelled > 0.0 { ahead - share * cancelled + (behind - (1.0 - share) * cancelled).min(0.0) } else { ahead };
             ahead.max(0.0).min(size)
@@ -399,7 +400,8 @@ impl Account {
     /// Re-estimate the queue ahead of every resting order from a new book.
     fn update_queues(&mut self, book: &Book) {
         let queue = self.cfg.queue;
-        for order in self.quotes.iter_mut().filter(|o| o.active) {
+        // A book older than the order (a late one) says nothing about its queue.
+        for order in self.quotes.iter_mut().filter(|o| o.active && o.since_ns <= event_ns(book)) {
             requeue(order, queue, book);
         }
     }
@@ -472,8 +474,11 @@ impl Account {
             self.rejected += 1;
         }
         self.execute_marketable(at, id, m);
-        if let (Some(book), Some(order)) = (book, self.quotes.iter_mut().find(|o| o.id == id)) {
-            requeue(order, cfg.queue, book);
+        match (book, self.quotes.iter_mut().find(|o| o.id == id)) {
+            (Some(book), Some(order)) => requeue(order, cfg.queue, book),
+            // Accepted unseen: whether a post-only order would have been rejected is unknown.
+            (None, Some(_)) => self.capture_gap(BOOK_GAP),
+            _ => {}
         }
     }
 
@@ -567,6 +572,12 @@ impl Account {
 
     /// A public print against our resting orders. It can only meet the one on its other side.
     fn print(&mut self, at: i64, buy: bool, px: f64, sz: f64, m: &Market) {
+        // At or through a resting order while the book is stale: the queue it met is unknown,
+        // and a fill that closes the round trip here would otherwise close it as observed.
+        let reaches = |o: &Order| o.active && buy != o.buy && if o.buy { px < o.price + 1e-8 } else { px > o.price - 1e-8 };
+        if self.quotes.iter().any(reaches) && fresh(m.physical.as_ref(), at).is_none() {
+            self.capture_gap(BOOK_GAP);
+        }
         for mut order in std::mem::take(&mut self.quotes) {
             if !order.active || self.meet(at, buy, px, sz, &mut order, m) {
                 self.quotes.push(order);
@@ -660,6 +671,12 @@ mod tests {
         assert_eq!(ahead(Queue::RiskAverse, Some(6.0)), 5.0);
         assert!((ahead(Queue::PowerProb(2.0), Some(6.0)) - (6.0 - 36.0 / 52.0 * 5.0)).abs() < 1e-12);
         assert_eq!(ahead(Queue::FrontOfQueue, Some(0.0)), 0.0);
+        // After a print of 2 took 2 of the 6 ahead: 4 ahead, still 4 behind, and 10 - 5 - 2 = 3
+        // cancelled, half of them ahead.
+        let mut order = Order { id: 1, buy: true, price: 99.0, remaining: 1.0, active: true, since_ns: 0, ahead: Some(4.0), uncertain: false,
+                                passive: true, level: 10.0, printed: 2.0 };
+        requeue(&mut order, Queue::PowerProb(2.0), &book);
+        assert!((order.ahead.unwrap() - 2.5).abs() < 1e-12, "{:?}", order.ahead);
         // Joining: behind the displayed size, except in the optimistic bound.
         assert_eq!((ahead(Queue::RiskAverse, None), ahead(Queue::PowerProb(2.0), None), ahead(Queue::FrontOfQueue, None)), (5.0, 5.0, 0.0));
     }
@@ -683,9 +700,15 @@ mod tests {
         assert_eq!((order.ahead, order.printed, order.uncertain), (Some(5.0), 0.0, true));
         assert!(late.errors.contains("Late print during order/inventory exposure"));
 
+        // On time and under a current book it counts; with no current book the queue it met is unknown.
+        let side = |px: f64| crate::data::hub::Side { n: 1, px: [px, 0.0, 0.0, 0.0, 0.0], sz: [1.0, 0.0, 0.0, 0.0, 0.0] };
+        let seen = Market { physical: Some(Book { exchange_ms: Some(19_000), received_ns: 19 * SECOND, bids: side(98.0), asks: side(100.0) }), ..market.clone() };
         let mut on_time = resting(Config::reference(), true, 99.0, SECOND);
-        on_time.handle(&print(20 * SECOND), &market, &tape);
-        assert_eq!((on_time.quotes[0].ahead, on_time.errors.len()), (Some(3.0), 0));
+        on_time.handle(&print(20 * SECOND), &seen, &tape);
+        assert_eq!((on_time.quotes[0].ahead, on_time.quotes[0].uncertain, on_time.errors.len()), (Some(3.0), false, 0));
+        let mut unseen = resting(Config::reference(), true, 99.0, SECOND);
+        unseen.handle(&print(20 * SECOND), &market, &tape);
+        assert!(unseen.quotes[0].uncertain && unseen.errors.contains(BOOK_GAP));
     }
 
     /// Asks at or below a resting bid mean the bid was hit, print or no print: 0.4 came

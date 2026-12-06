@@ -116,7 +116,11 @@ impl Market {
     pub fn apply(&mut self, event: &Event, tape: &Tape) {
         match event.kind {
             Kind::Book { index, .. } => self.physical = Some(tape.books[index as usize]),
-            Kind::ReceivedBook(i) => self.received = Some(tape.books[i as usize]),
+            // The newest by the venue's clock among those received: a snapshot that arrives
+            // after a newer one does not take the decision back in time.
+            Kind::ReceivedBook(i) => if self.received.is_none_or(|known| known.exchange_ms <= tape.books[i as usize].exchange_ms) {
+                self.received = Some(tape.books[i as usize]);
+            },
             Kind::UncertainClock { until_ns } => self.uncertain_until_ns = self.uncertain_until_ns.max(until_ns),
             Kind::Params(i) => for (calib, schedule) in self.calib.iter_mut().zip(&tape.schedules) {
                 calib.1 = false;
