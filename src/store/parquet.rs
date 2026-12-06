@@ -3,6 +3,7 @@
 //! never sees a partial one. Readable directly from DuckDB, pandas or polars.
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
@@ -28,9 +29,13 @@ pub fn write(path: &Path, batch: &RecordBatch, delta: &[&str], notes: &[(&str, S
     }
     std::fs::create_dir_all(path.parent().context("table directory")?)?;
     let partial = path.with_extension("tmp");
-    let mut writer = ArrowWriter::try_new(File::create(&partial)?, batch.schema(), Some(properties.build()))?;
+    // Encoded in memory, written and read in one piece: the data folders are mounted from
+    // Windows, where every small read or write is a round trip.
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties.build()))?;
     writer.write(batch)?;
-    writer.into_inner()?.sync_all()?;
+    let mut file = File::create(&partial)?;
+    file.write_all(&writer.into_inner()?)?;
+    file.sync_all()?;
     std::fs::rename(&partial, path)?;
     // The Docker Desktop bind mount once reported a just-renamed file as missing.
     ensure!(path.is_file(), "{} missing after rename", path.display());
@@ -39,7 +44,7 @@ pub fn write(path: &Path, batch: &RecordBatch, delta: &[&str], notes: &[(&str, S
 
 /// All batches of a table and its file-level notes.
 pub fn read(path: &Path) -> Result<(Vec<RecordBatch>, HashMap<String, String>)> {
-    let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(std::fs::read(path)?))?;
     let notes = builder.metadata().file_metadata().key_value_metadata().into_iter().flatten()
         .filter_map(|kv| Some((kv.key.clone(), kv.value.clone()?))).collect();
     let batches = builder.build()?.collect::<std::result::Result<Vec<_>, _>>()?;
