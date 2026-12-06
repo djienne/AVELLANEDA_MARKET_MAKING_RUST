@@ -302,25 +302,6 @@ pub fn quote_decision(p: &Params, policy: &Policy, book: &Book, now_ns: i64, qua
     Ok(Decision { action, price, quantity, value, reason: "model".into() })
 }
 
-/// Reference policy without a model: quote 5 bp from mid (or the nearest supported
-/// distance), liquidate at the holding limit. Prices are not rounded to the tick.
-pub fn fixed_quote(p: &Params, book: &Book, quantity: f64, remaining_seconds: f64) -> Result<Decision> {
-    let mid = (book.bids.px[0] + book.asks.px[0]) / 2.0;
-    let decision = |action, price, quantity| Decision { action, price, quantity, value: 0.0, reason: "fixed".into() };
-    if quantity > 0.0 && remaining_seconds <= 0.0 {
-        return Ok(decision(Action::Liquidate, Some(liquidation(book, quantity, p.market.taker_fee)?.1), quantity));
-    }
-    let model = if quantity > 0.0 { &p.intensity.ask } else { &p.intensity.bid };
-    let delta = model.min_delta.max(mid * 0.0005);
-    Ok(if delta > model.max_delta {
-        decision(Action::Wait, None, quantity)
-    } else if quantity > 0.0 {
-        decision(Action::Sell, Some(mid + delta), quantity)
-    } else {
-        decision(Action::Buy, Some(mid - delta), p.quantity)
-    })
-}
-
 /// Risk ratio: the model's risk penalty for holding the position over the planning horizon,
 /// in units of one maker fee on that position. Dimensionless.
 ///

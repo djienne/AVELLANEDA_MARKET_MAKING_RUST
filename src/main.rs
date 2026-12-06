@@ -84,6 +84,9 @@ enum Command {
         /// New grid: first UTC day, YYYY-MM-DD.
         #[arg(long)]
         from: Option<String>,
+        /// New grid: every cell runs the two-sided policy (long or short one position).
+        #[arg(long)]
+        shorts: bool,
         /// New grid: a full specification (coins, start, stake, cells, scenarios) as JSON.
         #[arg(long)]
         spec: Option<PathBuf>,
@@ -176,11 +179,11 @@ fn main() -> Result<()> {
                 std::thread::sleep(std::time::Duration::from_secs_f64(hours * 3600.0));
             }
         }
-        Command::Follow { dir, coins, from, spec, until, max_lag_minutes, jobs } => {
+        Command::Follow { dir, coins, from, shorts, spec, until, max_lag_minutes, jobs } => {
             rayon::ThreadPoolBuilder::new().num_threads(jobs.unwrap_or(0)).build_global()?;
             let spec = match (spec, coins.is_empty(), from) {
                 (Some(path), ..) => Some(serde_json::from_str(&std::fs::read_to_string(&path).with_context(|| path.display().to_string())?)?),
-                (None, false, Some(from)) => Some(Spec::default_grid(coins, &from)),
+                (None, false, Some(from)) => Some(Spec::default_grid(coins, &from, shorts)),
                 _ => None,
             };
             let until = until.map(|day| parse_day(&day)).transpose()?;

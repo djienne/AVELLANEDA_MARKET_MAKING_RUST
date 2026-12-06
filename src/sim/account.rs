@@ -15,7 +15,8 @@ use super::tape::{Event, Kind, Market, Tape};
 use crate::calib::grid::MAX_AGE;
 use crate::calib::params::{validate, Params, HORIZON};
 use crate::data::hub::Book;
-use crate::model::quote::{fixed_quote, liquidation, quote_decision, Action, Policy};
+use crate::model::quote::Policy;
+use crate::model::two_sided::{close_out, decide, fixed_quote};
 use crate::time::{DAY, SECOND};
 
 /// Liquidate when the position is worth 1 % of its entry notional less than at entry.
@@ -74,6 +75,10 @@ pub struct Config {
     /// The trial ends after this many days; `None` runs until the drawdown stop.
     pub trial_days: Option<i64>,
     pub seed: u64,
+    /// The account may also be short one position: flat, it quotes both sides
+    /// (`model::two_sided`). Off (the reference): flat or long only.
+    #[serde(default)]
+    pub shorts: bool,
 }
 
 impl Config {
@@ -81,7 +86,7 @@ impl Config {
     pub fn reference() -> Self {
         Self { strategy: Strategy::Model(Policy::default()), variant: 0, latency: Latency::Fixed(1.0), queue: Queue::RiskAverse,
                post_only: true, post_only_exits: false, book_fills: false, keep_unchanged: false,
-               trial_days: Some(7), seed: 0 }
+               trial_days: Some(7), seed: 0, shorts: false }
     }
 }
 
@@ -168,12 +173,14 @@ type Plan = (bool, f64, f64, bool);
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Account {
     pub cfg: Config,
-    /// USDC since the start; base units held.
+    /// USDC since the start; base units held (negative: short).
     pub cash: f64,
     pub quantity: f64,
     pub fees: f64,
     pub funding_paid: f64,
-    order: Option<Order>,
+    /// Orders sent and not yet filled or cancelled: one, or a bid and an ask while a
+    /// two-sided account is flat.
+    quotes: Vec<Order>,
     orders: u64,
     /// Our own pending events, in the order they were scheduled.
     pending: Vec<(i64, Dynamic)>,
@@ -227,9 +234,28 @@ fn visible_queue(book: &Book, buy: bool, price: f64) -> Option<f64> {
     (if buy { price >= last } else { price <= last }).then_some(0.0)
 }
 
+/// Re-estimate the queue ahead of one resting order from a new book.
+fn requeue(order: &mut Order, queue: Queue, book: &Book) {
+    let Some(size) = visible_queue(book, order.buy, order.price) else { return };
+    order.ahead = Some(match (order.ahead, queue) {
+        (None, Queue::FrontOfQueue) => 0.0,
+        (None, _) => size,
+        (Some(ahead), Queue::PowerProb(n)) => {
+            // The level shrank by more than the prints explain: someone cancelled.
+            let cancelled = order.level - size - order.printed;
+            let behind = (order.level - ahead).max(0.0);
+            let share = if ahead > 0.0 { ahead.powf(n) / (ahead.powf(n) + behind.powf(n)) } else { 0.0 };
+            let ahead = if cancelled > 0.0 { ahead - share * cancelled + (behind - (1.0 - share) * cancelled).min(0.0) } else { ahead };
+            ahead.max(0.0).min(size)
+        }
+        (Some(ahead), _) => ahead.min(size),
+    });
+    (order.level, order.printed) = (size, 0.0);
+}
+
 impl Account {
     pub fn new(cfg: Config) -> Self {
-        Self { cfg, cash: 0.0, quantity: 0.0, fees: 0.0, funding_paid: 0.0, order: None, orders: 0, pending: Vec::new(),
+        Self { cfg, cash: 0.0, quantity: 0.0, fees: 0.0, funding_paid: 0.0, quotes: Vec::new(), orders: 0, pending: Vec::new(),
                pending_cancel: false, first_fill: None, cycle_cash: 0.0, cycle_notional: 0.0, cooldown_ns: 0, closed_pending: false,
                cycle_uncertain: false, force_gap_exit: false, trial: Trial::default(), paused: false, rng: cfg.seed, fills: Vec::new(),
                cycles: Vec::new(), errors: BTreeSet::new(), gap_events: 0, liquidation_pnl: None, peak_pnl: 0.0, max_drawdown: 0.0,
@@ -262,12 +288,12 @@ impl Account {
 
     /// A capture problem while exposed: the order and the open cycle can no longer be trusted.
     fn capture_gap(&mut self, reason: &str) {
-        if self.quantity == 0.0 && self.order.is_none() {
+        if self.quantity == 0.0 && self.quotes.is_empty() {
             return;
         }
         self.errors.insert(reason.into());
         self.gap_events += 1;
-        if let Some(order) = &mut self.order {
+        for order in &mut self.quotes {
             order.uncertain = true;
         }
         if self.quantity != 0.0 {
@@ -275,13 +301,19 @@ impl Account {
         }
     }
 
-    /// Wealth if the position were sold into `book` now. Flat cash needs no price.
+    /// Wealth if the position were closed into `book` now. Flat cash needs no price.
     fn mark(&self, at: i64, book: Option<&Book>, m: &Market) -> Option<f64> {
-        if self.quantity <= 1e-12 {
+        if self.quantity.abs() <= 1e-12 {
             return Some(self.cash);
         }
         let fee = self.params(m).map_or(0.00045, |p| p.market.taker_fee);
-        Some(self.cash + liquidation(fresh(book, at)?, self.quantity, fee).ok()?.0)
+        Some(self.cash + close_out(fresh(book, at)?, self.quantity, fee).ok()?.0)
+    }
+
+    /// How much of `order` may fill now: all of it, except that an account without shorts
+    /// never sells more than it holds.
+    fn room(&self, order: &Order) -> f64 {
+        if order.buy || self.cfg.shorts { order.remaining } else { order.remaining.min(self.quantity) }
     }
 
     fn observe(&mut self, value: f64) {
@@ -292,20 +324,27 @@ impl Account {
 
     fn fill(&mut self, at: i64, buy: bool, amount: f64, price: f64, taker: bool, uncertain: bool, m: &Market) {
         let Some(market) = self.params(m).map(|p| &p.market).filter(|_| amount > 1e-12) else { return };
-        if buy && self.quantity <= 1e-12 {
+        let signed = if buy { amount } else { -amount };
+        // More than the position it meets: the fill closes that round trip, and the rest opens the next.
+        if self.quantity * signed < 0.0 && amount > self.quantity.abs() + 1e-10 {
+            let closing = self.quantity.abs();
+            self.fill(at, buy, closing, price, taker, uncertain, m);
+            return self.fill(at, buy, amount - closing, price, taker, uncertain, m);
+        }
+        if self.quantity.abs() <= 1e-12 {
             (self.first_fill, self.cycle_cash, self.cycle_notional) = (Some(at), self.cash, 0.0);
             (self.cycle_uncertain, self.force_gap_exit) = (uncertain, uncertain);
         }
-        if buy {
-            self.cycle_notional += amount * price;
+        if self.quantity * signed >= 0.0 {
+            self.cycle_notional += amount * price; // entry notional, the position stop's scale
         }
         let maker = !taker;
         let cost = amount * price * if maker { market.maker_fee } else { market.taker_fee };
         self.fees += cost;
         self.cash += if buy { -amount * price - cost } else { amount * price - cost };
-        self.quantity += if buy { amount } else { -amount };
+        self.quantity += signed;
         self.fills.push(Fill { time_ns: at, buy, quantity: amount, price, fee: cost, maker, book: false });
-        if self.quantity < 1e-10 {
+        if self.quantity.abs() < 1e-10 {
             self.quantity = 0.0;
             self.cycles.push(Cycle { entry_ns: self.first_fill.unwrap_or(at), exit_ns: at, pnl: self.cash - self.cycle_cash,
                                      observable: !self.cycle_uncertain });
@@ -314,68 +353,59 @@ impl Account {
     }
 
     /// Take what the visible book offers at or inside the order's limit, as a taker.
-    fn execute_marketable(&mut self, at: i64, m: &Market) {
+    fn execute_marketable(&mut self, at: i64, id: u64, m: &Market) {
         let Some(book) = fresh(m.physical.as_ref(), at) else { return }; // unseen book: the order just rests
-        let Some(mut order) = self.order.take() else { return };
+        let Some(index) = self.quotes.iter().position(|o| o.id == id) else { return };
+        let mut order = self.quotes.remove(index);
         let side = if order.buy { &book.asks } else { &book.bids };
         for i in 0..side.n {
             if (order.buy && side.px[i] > order.price) || (!order.buy && side.px[i] < order.price) {
                 break;
             }
-            let amount = order.remaining.min(side.sz[i]).min(if order.buy { order.remaining } else { self.quantity });
+            let amount = side.sz[i].min(self.room(&order));
             self.fill(at, order.buy, amount, side.px[i], true, order.uncertain, m);
             order.remaining -= amount;
             if order.remaining < 1e-10 {
                 return;
             }
         }
-        self.order = Some(order);
+        self.quotes.insert(index, order);
     }
 
     /// The other side now stands at or through our resting price: taken as hit (see
     /// `Config::book_fills`). It fills at its own price, as maker, up to the size that
     /// came through. A book older than the order (a late one) says nothing about it.
     fn sweep(&mut self, at: i64, book: &Book, m: &Market) {
-        let Some(mut order) = self.order.take_if(|o| o.active && o.since_ns <= event_ns(book)) else { return };
-        let side = if order.buy { &book.asks } else { &book.bids };
-        let through: f64 = (0..side.n).take_while(|i| if order.buy { side.px[*i] <= order.price } else { side.px[*i] >= order.price })
-            .map(|i| side.sz[i]).sum();
-        let amount = order.remaining.min(through).min(if order.buy { order.remaining } else { self.quantity });
-        if amount > 1e-12 {
-            let before = self.fills.len();
-            self.fill(at, order.buy, amount, order.price, false, order.uncertain, m);
-            self.fills[before..].iter_mut().for_each(|fill| fill.book = true);
-            self.swept += 1;
-            order.remaining -= amount;
-        }
-        if order.remaining >= 1e-10 {
-            self.order = Some(order);
-        }
-    }
-
-    /// Re-estimate the queue ahead from a new book.
-    fn update_queue(&mut self, book: &Book) {
-        let queue = self.cfg.queue;
-        let Some(order) = self.order.as_mut().filter(|o| o.active) else { return };
-        let Some(size) = visible_queue(book, order.buy, order.price) else { return };
-        order.ahead = Some(match (order.ahead, queue) {
-            (None, Queue::FrontOfQueue) => 0.0,
-            (None, _) => size,
-            (Some(ahead), Queue::PowerProb(n)) => {
-                // The level shrank by more than the prints explain: someone cancelled.
-                let cancelled = order.level - size - order.printed;
-                let behind = (order.level - ahead).max(0.0);
-                let share = if ahead > 0.0 { ahead.powf(n) / (ahead.powf(n) + behind.powf(n)) } else { 0.0 };
-                let ahead = if cancelled > 0.0 { ahead - share * cancelled + (behind - (1.0 - share) * cancelled).min(0.0) } else { ahead };
-                ahead.max(0.0).min(size)
+        for mut order in std::mem::take(&mut self.quotes) {
+            if order.active && order.since_ns <= event_ns(book) {
+                let side = if order.buy { &book.asks } else { &book.bids };
+                let through: f64 = (0..side.n).take_while(|i| if order.buy { side.px[*i] <= order.price } else { side.px[*i] >= order.price })
+                    .map(|i| side.sz[i]).sum();
+                let amount = through.min(self.room(&order));
+                if amount > 1e-12 {
+                    let before = self.fills.len();
+                    self.fill(at, order.buy, amount, order.price, false, order.uncertain, m);
+                    self.fills[before..].iter_mut().for_each(|fill| fill.book = true);
+                    self.swept += 1;
+                    order.remaining -= amount;
+                }
             }
-            (Some(ahead), _) => ahead.min(size),
-        });
-        (order.level, order.printed) = (size, 0.0);
+            if order.remaining >= 1e-10 {
+                self.quotes.push(order);
+            }
+        }
     }
 
-    /// What to do now with no order resting. Risk decisions see only received books.
-    fn plan(&mut self, at: i64, m: &Market) -> Option<Plan> {
+    /// Re-estimate the queue ahead of every resting order from a new book.
+    fn update_queues(&mut self, book: &Book) {
+        let queue = self.cfg.queue;
+        for order in self.quotes.iter_mut().filter(|o| o.active) {
+            requeue(order, queue, book);
+        }
+    }
+
+    /// What to send now with no order resting. Risk decisions see only received books.
+    fn plan(&mut self, at: i64, m: &Market) -> Vec<Plan> {
         if self.closed_pending {
             let lock = SECOND * match self.cfg.strategy { Strategy::Model(policy) => policy.lock_seconds, Strategy::FixedQuote => 900 };
             (self.cooldown_ns, self.closed_pending) = ((at.div_euclid(lock) + 1) * lock, false);
@@ -394,49 +424,56 @@ impl Account {
             protective |= value.is_some_and(|v| v - self.cycle_cash <= -POSITION_STOP * self.cycle_notional);
         }
         if self.quantity == 0.0 && (!eligible || stopped || at < self.cooldown_ns) {
-            return None;
+            return Vec::new();
         }
-        let (book, params) = (fresh(m.received.as_ref(), at)?, params?);
+        let (Some(book), Some(params)) = (fresh(m.received.as_ref(), at), params) else { return Vec::new() };
+        // Closing the position: sell a long, buy back a short.
+        let close = |price: f64| (self.quantity < 0.0, price, self.quantity.abs(), false);
         if self.quantity != 0.0 && protective {
-            let price = liquidation(book, self.quantity, params.market.taker_fee).ok()?.1;
-            return Some((false, price, self.quantity, false));
+            return close_out(book, self.quantity, params.market.taker_fee).map(|(_, price)| close(price)).into_iter().collect();
         }
         let remaining = self.first_fill.map_or(HORIZON as f64, |first| HORIZON as f64 - (at - first) as f64 / 1e9);
-        let decision = match self.cfg.strategy {
-            Strategy::Model(policy) => quote_decision(params, &policy, book, at, self.quantity, remaining),
-            Strategy::FixedQuote => fixed_quote(params, book, self.quantity, remaining),
-        }.ok()?;
-        match decision.action {
-            Action::Wait => None,
-            action => Some((action == Action::Buy, decision.price?, decision.quantity, action != Action::Liquidate)),
-        }
+        let Ok(quotes) = (match self.cfg.strategy {
+            Strategy::Model(policy) => decide(params, &policy, book, at, self.quantity, remaining, self.cfg.shorts),
+            Strategy::FixedQuote => fixed_quote(params, book, self.quantity, remaining, self.cfg.shorts),
+        }) else { return Vec::new() };
+        let quote = |buy: bool, price: Option<f64>| price.map(|price| (buy, price, quotes.quantity, true));
+        [quote(true, quotes.bid), quote(false, quotes.ask), quotes.liquidate.map(close)].into_iter().flatten().collect()
     }
 
     fn decide(&mut self, at: i64, m: &Market) {
-        if let Some((buy, price, remaining, passive)) = self.plan(at, m) {
+        let plans = self.plan(at, m);
+        if plans.is_empty() {
+            return;
+        }
+        // A bid and an ask leave in one request: one latency for both.
+        let effective = at + self.latency();
+        for (buy, price, remaining, passive) in plans {
             self.orders += 1;
             self.placed += 1;
-            self.order = Some(Order { id: self.orders, buy, price, remaining, active: false, since_ns: 0, ahead: None, uncertain: false,
-                                      passive, level: 0.0, printed: 0.0 });
-            let at = at + self.latency();
-            self.pending.push((at, Dynamic::Activate(self.orders)));
+            self.quotes.push(Order { id: self.orders, buy, price, remaining, active: false, since_ns: 0, ahead: None, uncertain: false,
+                                     passive, level: 0.0, printed: 0.0 });
+            self.pending.push((effective, Dynamic::Activate(self.orders)));
         }
     }
 
     /// The venue accepts the order: post-only check, then anything marketable, then the queue.
     fn activate(&mut self, at: i64, id: u64, m: &Market) {
-        let (post_only, post_only_exits) = (self.cfg.post_only, self.cfg.post_only_exits);
-        let Some(order) = self.order.as_mut().filter(|o| o.id == id) else { return };
+        let (cfg, position) = (self.cfg, self.quantity);
+        let Some(index) = self.quotes.iter().position(|o| o.id == id) else { return };
+        let order = &mut self.quotes[index];
         (order.active, order.since_ns) = (true, at);
         let book = fresh(m.physical.as_ref(), at);
         let crosses = book.is_some_and(|b| if order.buy { b.asks.px[0] <= order.price } else { b.bids.px[0] >= order.price });
-        if crosses && if order.buy { post_only } else { order.passive && post_only_exits } {
-            self.order = None; // rejected; the next loop decides again
+        // An entry opens a position; an exit quotes against the one held. Without shorts: buys and sells.
+        let entry = if cfg.shorts { position == 0.0 || order.buy == (position > 0.0) } else { order.buy };
+        if crosses && if entry { cfg.post_only } else { order.passive && cfg.post_only_exits } {
+            self.quotes.remove(index); // rejected; the next loop decides again
             self.rejected += 1;
         }
-        self.execute_marketable(at, m);
-        if let Some(book) = book {
-            self.update_queue(book);
+        self.execute_marketable(at, id, m);
+        if let (Some(book), Some(order)) = (book, self.quotes.iter_mut().find(|o| o.id == id)) {
+            requeue(order, cfg.queue, book);
         }
     }
 
@@ -446,7 +483,8 @@ impl Account {
             match self.pending.remove(i) {
                 (at, Dynamic::Activate(id)) => self.activate(at, id, m),
                 (at, Dynamic::Cancel) => {
-                    (self.order, self.pending_cancel) = (None, false);
+                    self.quotes.clear();
+                    self.pending_cancel = false;
                     self.decide(at, m);
                 }
             }
@@ -465,7 +503,7 @@ impl Account {
                 if self.cfg.book_fills {
                     self.sweep(at, book, m);
                 }
-                self.update_queue(book);
+                self.update_queues(book);
             }
             Kind::UncertainClock { .. } => self.capture_gap("Rejected clock during order/inventory exposure"),
             Kind::Loop => {
@@ -473,10 +511,10 @@ impl Account {
                     self.capture_gap(BOOK_GAP);
                 }
                 if self.pending_cancel {
-                } else if self.order.is_none() {
+                } else if self.quotes.is_empty() {
                     self.decide(at, m);
                 } else if !(self.cfg.keep_unchanged && self.unchanged(at, m)) {
-                    // The old order stays exposed until the cancellation takes effect.
+                    // The old orders stay exposed until the cancellation takes effect.
                     self.pending_cancel = true;
                     self.cancelled += 1;
                     let at = at + self.latency();
@@ -500,17 +538,18 @@ impl Account {
             }
             Kind::MissingFunding if self.quantity != 0.0 => self.capture_gap("Settled funding observation missing"),
             Kind::Terminal => {
-                self.order = None;
+                self.quotes.clear();
                 if self.mark(at, m.physical.as_ref(), m).is_none() {
-                    // No fresh book to sell into: the position leaves at the first chance and
+                    // No fresh book to close into: the position leaves at the first chance and
                     // its round trip, which now spans two evaluation blocks, is not counted as observed.
                     self.capture_gap("Terminal liquidation unobservable");
                     return;
                 }
                 if let (true, Some(book), Some(p)) = (self.quantity != 0.0, m.physical.as_ref(), self.params(m)) {
-                    let taker = p.market.taker_fee;
-                    if let Ok((proceeds, _)) = liquidation(book, self.quantity, taker) {
-                        self.fill(at, false, self.quantity, proceeds / self.quantity / (1.0 - taker), true, false, m);
+                    let (taker, short, size) = (p.market.taker_fee, self.quantity < 0.0, self.quantity.abs());
+                    if let Ok((cash, _)) = close_out(book, self.quantity, taker) {
+                        // One fill at the average price of the levels taken.
+                        self.fill(at, short, size, cash.abs() / size / if short { 1.0 + taker } else { 1.0 - taker }, true, false, m);
                     }
                 }
                 self.observe(self.cash);
@@ -519,25 +558,29 @@ impl Account {
         }
     }
 
+    /// The new decision repeats the resting orders, side for side and price for price.
     fn unchanged(&mut self, at: i64, m: &Market) -> bool {
-        let plan = self.plan(at, m);
-        matches!((plan, &self.order), (Some((buy, price, ..)), Some(order)) if order.buy == buy && (order.price - price).abs() < 1e-12)
+        let plans = self.plan(at, m);
+        plans.len() == self.quotes.len()
+            && plans.iter().all(|(buy, price, ..)| self.quotes.iter().any(|order| order.buy == *buy && (order.price - price).abs() < 1e-12))
     }
 
-    /// A public print against our resting order.
+    /// A public print against our resting orders. It can only meet the one on its other side.
     fn print(&mut self, at: i64, buy: bool, px: f64, sz: f64, m: &Market) {
-        if !self.order.as_ref().is_some_and(|o| o.active) {
-            return;
+        for mut order in std::mem::take(&mut self.quotes) {
+            if !order.active || self.meet(at, buy, px, sz, &mut order, m) {
+                self.quotes.push(order);
+            }
         }
-        let Some(mut order) = self.order.take() else { return };
+    }
+
+    /// One print against one resting order; false once the order is filled.
+    fn meet(&mut self, at: i64, buy: bool, px: f64, sz: f64, order: &mut Order, m: &Market) -> bool {
         let touched = buy != order.buy && (px - order.price).abs() < 1e-8;
         let crossed = buy != order.buy && if order.buy { px < order.price } else { px > order.price };
         let mut amount = sz;
         if touched {
-            let Some(ahead) = order.ahead else {
-                self.order = Some(order); // no queue claim outside the observed depth
-                return;
-            };
+            let Some(ahead) = order.ahead else { return true }; // no queue claim outside the observed depth
             let consumed = amount.min(ahead);
             order.ahead = Some(ahead - consumed);
             order.printed += sz;
@@ -549,14 +592,11 @@ impl Account {
         if (crossed || touched) && amount > 1e-12 {
             // Even a through-print fills no more than it printed: historical flow does not
             // include our order's demand for liquidity.
-            let amount = amount.min(order.remaining).min(if order.buy { amount } else { self.quantity });
+            let amount = amount.min(self.room(order));
             self.fill(at, order.buy, amount, order.price, false, order.uncertain, m);
             order.remaining -= amount;
-            if order.remaining < 1e-10 {
-                return;
-            }
         }
-        self.order = Some(order);
+        order.remaining >= 1e-10
     }
 }
 
@@ -612,11 +652,10 @@ mod tests {
         let side = |px: f64, sz: f64| crate::data::hub::Side { n: 1, px: [px, 0.0, 0.0, 0.0, 0.0], sz: [sz, 0.0, 0.0, 0.0, 0.0] };
         let book = Book { exchange_ms: Some(0), received_ns: 0, bids: side(99.0, 5.0), asks: side(101.0, 1.0) };
         let ahead = |queue: Queue, start: Option<f64>| {
-            let mut account = Account::new(Config { queue, ..Config::reference() });
-            account.order = Some(Order { id: 1, buy: true, price: 99.0, remaining: 1.0, active: true, since_ns: 0, ahead: start, uncertain: false,
-                                         passive: true, level: 10.0, printed: 0.0 });
-            account.update_queue(&book);
-            account.order.unwrap().ahead.unwrap()
+            let mut order = Order { id: 1, buy: true, price: 99.0, remaining: 1.0, active: true, since_ns: 0, ahead: start, uncertain: false,
+                                    passive: true, level: 10.0, printed: 0.0 };
+            requeue(&mut order, queue, &book);
+            order.ahead.unwrap()
         };
         assert_eq!(ahead(Queue::RiskAverse, Some(6.0)), 5.0);
         assert!((ahead(Queue::PowerProb(2.0), Some(6.0)) - (6.0 - 36.0 / 52.0 * 5.0)).abs() < 1e-12);
@@ -627,8 +666,8 @@ mod tests {
 
     fn resting(cfg: Config, buy: bool, price: f64, since_ns: i64) -> Account {
         let mut account = Account::new(cfg);
-        account.order = Some(Order { id: 1, buy, price, remaining: 1.0, active: true, since_ns, ahead: Some(5.0), uncertain: false,
-                                     passive: true, level: 5.0, printed: 0.0 });
+        account.quotes.push(Order { id: 1, buy, price, remaining: 1.0, active: true, since_ns, ahead: Some(5.0), uncertain: false,
+                                    passive: true, level: 5.0, printed: 0.0 });
         account
     }
 
@@ -640,13 +679,13 @@ mod tests {
         let print = |event_ns: i64| Event { at_ns: 20 * SECOND, kind: Kind::Trade { buy: false, px: 99.0, sz: 2.0, event_ns } };
         let mut late = resting(Config::reference(), true, 99.0, SECOND);
         late.handle(&print(5 * SECOND), &market, &tape);
-        let order = late.order.clone().unwrap();
+        let order = late.quotes[0].clone();
         assert_eq!((order.ahead, order.printed, order.uncertain), (Some(5.0), 0.0, true));
         assert!(late.errors.contains("Late print during order/inventory exposure"));
 
         let mut on_time = resting(Config::reference(), true, 99.0, SECOND);
         on_time.handle(&print(20 * SECOND), &market, &tape);
-        assert_eq!((on_time.order.clone().unwrap().ahead, on_time.errors.len()), (Some(3.0), 0));
+        assert_eq!((on_time.quotes[0].ahead, on_time.errors.len()), (Some(3.0), 0));
     }
 
     /// Asks at or below a resting bid mean the bid was hit, print or no print: 0.4 came
@@ -661,7 +700,7 @@ mod tests {
         let after = |cfg: Config, index: u32| {
             let mut account = resting(cfg, true, 99.0, 8 * SECOND);
             account.handle(&Event { at_ns: 10 * SECOND, kind: Kind::Book { index, gap: false } }, &market, &tape);
-            (account.order.unwrap().remaining, account.swept)
+            (account.quotes[0].remaining, account.swept)
         };
         let grid = Config { book_fills: true, ..Config::reference() };
         assert!((after(grid, 0).0 - 0.6).abs() < 1e-12 && after(grid, 0).1 == 1, "asks at 98.9 came through the bid at 99");

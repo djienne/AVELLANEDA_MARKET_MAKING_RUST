@@ -64,6 +64,9 @@ pub struct Cell {
     pub lock_seconds: i64,
     #[serde(default)]
     pub keep_unchanged: bool,
+    /// `Config::shorts`: the two-sided policy, long or short one position.
+    #[serde(default)]
+    pub shorts: bool,
 }
 
 /// How orders meet the market: a robustness axis, not a hypothesis.
@@ -96,9 +99,10 @@ impl Spec {
     ///   pessimistic  back of the queue; hit whenever the book comes through the order
     ///   central      PowerProb(2) queue; filled by prints only (the Python replay's rule)
     ///   optimistic   front of the queue; prints only
-    pub fn default_grid(coins: Vec<String>, start: &str) -> Self {
+    /// `shorts`: every cell runs the two-sided policy instead of the flat/long one.
+    pub fn default_grid(coins: Vec<String>, start: &str, shorts: bool) -> Self {
         let base = Cell { name: "base".into(), rho: None, gamma_usdc: default_gamma(), planning_seconds: HORIZON,
-                          markout_seconds: Some(STEP), lock_seconds: 900, keep_unchanged: false };
+                          markout_seconds: Some(STEP), lock_seconds: 900, keep_unchanged: false, shorts };
         let cell = |name: &str, change: &dyn Fn(&mut Cell)| { let mut c = Cell { name: name.into(), ..base.clone() }; change(&mut c); c };
         let cells = vec![
             base.clone(),
@@ -145,7 +149,7 @@ impl Spec {
         let seed = format!("{coin}/{}/{}", cell.name, scenario.name).bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
         Config { strategy: Strategy::Model(policy), variant: cell.markout_seconds.map_or(0, |h| horizons.iter().position(|x| *x == h).unwrap_or(0)),
                  latency: scenario.latency, queue: scenario.queue, post_only: true, book_fills: scenario.book_fills,
-                 post_only_exits: true, keep_unchanged: cell.keep_unchanged, trial_days: None, seed }
+                 post_only_exits: true, keep_unchanged: cell.keep_unchanged, trial_days: None, seed, shorts: cell.shorts }
     }
 }
 

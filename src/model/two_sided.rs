@@ -54,6 +54,16 @@ pub fn cover(book: &Book, quantity: f64, fee: f64) -> Result<(f64, f64)> {
     bail!("Insufficient visible liquidation depth")
 }
 
+/// Cash received (negative: paid) after the fee, and the limit price, of closing
+/// `position` (signed) into the visible book.
+pub fn close_out(book: &Book, position: f64, fee: f64) -> Result<(f64, f64)> {
+    if position > 0.0 {
+        liquidation(book, position, fee)
+    } else {
+        cover(book, -position, fee).map(|(paid, price)| (-paid, price))
+    }
+}
+
 /// One side's candidates for one quantity: fill probability within a step, expected
 /// unfilled share of the step, and the value of a fill.
 struct Leg<'a> {
@@ -106,24 +116,24 @@ struct Problem<'a> {
 /// For a given `j` the best `i` maximizes gain + t x probability with t = c a_j.0: a
 /// vertex of the upper convex hull of the points (probability, gain), found by bisection
 /// on the hull's falling slopes. On ties the smaller probability wins, then the first `j`.
-fn best_pair(b: &[(f64, f64)], a: &[(f64, f64)], c: f64) -> (Option<usize>, Option<usize>, f64) {
+/// `rising` lists `b` by rising probability.
+fn best_pair(b: &[(f64, f64)], rising: &[usize], a: &[(f64, f64)], c: f64) -> (Option<usize>, Option<usize>, f64) {
     let point = |i: Option<usize>| i.map_or((0.0, 0.0), |i| b[i]);
-    let mut order: Vec<Option<usize>> = std::iter::once(None).chain((0..b.len()).map(Some)).collect();
-    order.sort_by(|x, y| point(*x).0.total_cmp(&point(*y).0).then(point(*y).1.total_cmp(&point(*x).1)));
-    let mut hull: Vec<Option<usize>> = Vec::new();
-    for i in order {
-        let (x, y) = point(i);
-        if hull.last().is_some_and(|last| point(*last).0 == x) {
-            continue; // same probability: the larger gain is already there
-        }
-        while hull.len() >= 2 {
-            let ((x1, y1), (x2, y2)) = (point(hull[hull.len() - 2]), point(hull[hull.len() - 1]));
-            if (y2 - y1) * (x - x1) > (y - y1) * (x2 - x1) {
+    let mut hull: Vec<Option<usize>> = vec![None];
+    'points: for &i in rising {
+        let (x, y) = b[i];
+        while let Some(&last) = hull.last() {
+            let (x2, y2) = point(last);
+            if x2 == x {
+                if y2 >= y {
+                    continue 'points; // same probability: the larger gain stands, the earlier on a tie
+                }
+            } else if hull.len() < 2 || { let (x1, y1) = point(hull[hull.len() - 2]); (y2 - y1) * (x - x1) > (y - y1) * (x2 - x1) } {
                 break;
             }
-            hull.pop(); // on or below the chord: never the best
+            hull.pop(); // on or below the chord to the new point: never the best
         }
-        hull.push(i);
+        hull.push(Some(i));
     }
     let slopes: Vec<f64> = hull.windows(2).map(|w| (point(w[1]).1 - point(w[0]).1) / (point(w[1]).0 - point(w[0]).0)).collect();
     let (mut best, mut pick) = (f64::NEG_INFINITY, (None, None));
@@ -146,6 +156,9 @@ fn solve(p: &Problem) -> (Choice, f64) {
     let mut flat = vec![0.0; n + 1];
     let mut held: Vec<Vec<f64>> = p.inventories.iter().map(|h| { let mut v = vec![0.0; n + 1]; v[n] = -h.cost; v }).collect();
     let mut result = (Choice::Wait, 0.0);
+    // Only a two-sided flat account needs the bids in order of probability.
+    let mut rising: Vec<usize> = (0..p.ask.as_ref().map_or(0, |_| p.bid.p.len())).collect();
+    rising.sort_by(|x, y| p.bid.p[*x].total_cmp(&p.bid.p[*y]));
     for i in (0..n).rev() {
         let (now, next) = (p.base + i as f64 * step, p.base + (i + 1) as f64 * step);
         let unlock = |at: f64| {
@@ -179,16 +192,29 @@ fn solve(p: &Problem) -> (Choice, f64) {
         let (stay, long) = (flat[i + 1], held[0][i + 1]);
         let risk = 0.5 * p.gamma * (p.quantity * p.quantity) * p.variance[i];
         let funding = if funding_due { p.quantity * p.mid * p.funding_rate } else { 0.0 };
-        let gains = |leg: &Leg, filled: f64, funding: f64| -> Vec<(f64, f64)> {
-            (0..leg.p.len()).map(|k| (leg.p[k], leg.p[k] * (leg.value[k] + filled - stay) - risk * (1.0 - leg.o[k]) - funding * leg.p[k])).collect()
+        let (bid, ask, value) = match &p.ask {
+            // Flat/long: the best bid against waiting, the first on a tie (as `quote.rs`).
+            None => {
+                let (b, (mut best, mut pick)) = (&p.bid, (stay, None));
+                for k in 0..b.p.len() {
+                    let score = b.p[k] * (b.value[k] + long) + (1.0 - b.p[k]) * stay - risk * (1.0 - b.o[k]) - funding * b.p[k];
+                    if score > best {
+                        (best, pick) = (score, Some(k));
+                    }
+                }
+                (pick, None, best)
+            }
+            Some(ask) => {
+                let short = held[1][i + 1];
+                let gains = |leg: &Leg, filled: f64, funding: f64| -> Vec<(f64, f64)> {
+                    (0..leg.p.len()).map(|k| (leg.p[k], leg.p[k] * (leg.value[k] + filled - stay) - risk * (1.0 - leg.o[k]) - funding * leg.p[k])).collect()
+                };
+                let both = flat[unlock_fill] + stay - long - short;
+                let (bid, ask, gain) = best_pair(&gains(&p.bid, long, funding), &rising, &gains(ask, short, -funding), both);
+                (bid, ask, stay + gain)
+            }
         };
-        let bids = gains(&p.bid, long, funding);
-        let (asks, both) = match &p.ask {
-            Some(ask) => (gains(ask, held[1][i + 1], -funding), flat[unlock_fill] + stay - long - held[1][i + 1]),
-            None => (Vec::new(), 0.0),
-        };
-        let (bid, ask, gain) = best_pair(&bids, &asks, both);
-        flat[i] = stay + gain;
+        flat[i] = value;
         if i == 0 && !p.holding {
             result = (Choice::Quote(bid, ask), flat[0]);
         }
@@ -245,6 +271,23 @@ pub fn decide(p: &Params, policy: &Policy, book: &Book, now_ns: i64, position: f
     })
 }
 
+/// Reference policy without a model: quotes 5 bp from mid (or the nearest supported
+/// distance) on the sides the position allows, liquidation at the holding limit. Prices
+/// are not rounded to the tick.
+pub fn fixed_quote(p: &Params, book: &Book, position: f64, remaining_seconds: f64, shorts: bool) -> Result<Quotes> {
+    let mid = (book.bids.px[0] + book.asks.px[0]) / 2.0;
+    if position != 0.0 && remaining_seconds <= 0.0 {
+        return Ok(Quotes { liquidate: Some(close_out(book, position, p.market.taker_fee)?.1), quantity: position.abs(), ..Quotes::default() });
+    }
+    let quote = |model: &Intensity, side: f64| {
+        let delta = model.min_delta.max(mid * 0.0005);
+        (delta <= model.max_delta).then(|| mid + side * delta)
+    };
+    Ok(Quotes { bid: if position <= 0.0 { quote(&p.intensity.bid, -1.0) } else { None },
+                ask: if position > 0.0 || (shorts && position == 0.0) { quote(&p.intensity.ask, 1.0) } else { None },
+                liquidate: None, quantity: if position == 0.0 { p.quantity } else { position.abs() }, value: 0.0 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,7 +318,9 @@ mod tests {
                     best = best.max(i.1 + j.1 + c * i.0 * j.0);
                 }
             }
-            let (i, j, value) = best_pair(&b, &a, c);
+            let mut rising: Vec<usize> = (0..b.len()).collect();
+            rising.sort_by(|x, y| b[*x].0.total_cmp(&b[*y].0));
+            let (i, j, value) = best_pair(&b, &rising, &a, c);
             let (pi, pj) = (i.map_or((0.0, 0.0), |i| b[i]), j.map_or((0.0, 0.0), |j| a[j]));
             assert!((value - best).abs() < 1e-12, "case {case}: {value} vs {best}");
             assert!((pi.1 + pj.1 + c * pi.0 * pj.0 - value).abs() < 1e-12, "case {case}: the pair returned does not give the value");
