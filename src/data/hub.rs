@@ -215,11 +215,12 @@ impl Hub {
         let mut starts = Vec::new();
         for root in &self.roots {
             let base = root.join("events").join(coin_key(coin)).join(stream);
+            // Newest first, across the date boundary.
             let mut hours = Vec::new();
             for date in list(&base).unwrap_or_default().into_iter().rev().take(2) {
-                hours.extend(list(&date)?);
+                hours.extend(list(&date)?.into_iter().rev());
             }
-            for hour in hours.iter().rev().take(2) {
+            for hour in hours.iter().take(2) {
                 starts.extend(list(hour)?.into_iter().filter_map(|p| name(&p)?.split_once('-')?.0.parse::<i64>().ok()));
             }
         }
@@ -427,9 +428,14 @@ mod tests {
     fn watermark_is_the_second_newest_part() {
         let root = std::env::temp_dir().join(format!("avmm-watermark-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let stream = root.join("events/X/l2_fast/1970-01-01");
+        let stream = root.join("events/X/l2_fast");
         let hub = Hub::new(vec![root.clone()]);
-        let touch = |hour: &str, file: &str| { std::fs::create_dir_all(stream.join(hour)).unwrap(); std::fs::write(stream.join(hour).join(file), b"").unwrap(); };
+        let touch_on = |date: &str, hour: &str, file: &str| {
+            let directory = stream.join(date).join(hour);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join(file), b"").unwrap();
+        };
+        let touch = |hour: &str, file: &str| touch_on("1970-01-01", hour, file);
         touch("00", "compact-1.parquet");
         assert_eq!(hub.watermark("X", "l2_fast").unwrap(), None, "a compacted hour alone: nothing is being written");
         touch("01", "100-a.parquet");
@@ -438,6 +444,15 @@ mod tests {
         assert_eq!(hub.watermark("X", "l2_fast").unwrap(), Some(100));
         touch("02", "220-a.parquet");
         assert_eq!(hub.watermark("X", "l2_fast").unwrap(), Some(160), "the second-newest part is in the hour before");
+        // Old hours may keep their parts for a long time; only the two newest hours count,
+        // also when they lie on the next date.
+        touch("23", "500-a.parquet");
+        touch("23", "560-a.parquet");
+        touch_on("1970-01-02", "00", "compact-1.parquet");
+        touch_on("1970-01-02", "01", "900-a.parquet");
+        assert_eq!(hub.watermark("X", "l2_fast").unwrap(), None, "one part in the two newest hours");
+        touch_on("1970-01-02", "01", "960-a.parquet");
+        assert_eq!(hub.watermark("X", "l2_fast").unwrap(), Some(900));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
