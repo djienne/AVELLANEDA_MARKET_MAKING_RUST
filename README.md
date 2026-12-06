@@ -61,8 +61,12 @@ docker compose logs -f avmm-grid
 Health is more than liveness: `avmm health` fails when the heartbeat stops, when a coin
 falls behind the hub without catching up, or when a coin cannot be read. The same block
 heads the report page. A grid far behind (first start, or after the fleet was stopped) is
-healthy while it is catching up; at the fleet's CPU share (0.1 core) that takes roughly
-45 minutes per missed day.
+healthy while it is catching up: it first reads the last day of the archive, then
+advances an hour of market time per step. A market day costs about 200 CPU-seconds, so
+at the fleet's CPU share (0.1 core) a missed day takes about half an hour.
+
+The services run as root inside their containers: `./runtime` is shared with the research
+container, and on this Windows bind mount one user cannot write what another created.
 
 The grid's coins and start day are fixed when it is created. To change them, give `--dir`
 a new directory; a grid refuses another specification, and a second process on the same

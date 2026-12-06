@@ -186,12 +186,18 @@ fn main() -> Result<()> {
             let until = until.map(|day| parse_day(&day)).transpose()?;
             let (mut grid, store) = (Grid::open(&dir, spec)?, ObsStore::new(cli.obs));
             std::fs::create_dir_all(dir.join("report"))?;
+            // The first step reads a day of archive per coin: minutes at the fleet's CPU share.
+            let starting = report::Status { heartbeat_ns: now_ns(), max_silence_seconds: 3600, notes: vec!["starting: reading the last day of the archive".into()], ..Default::default() };
+            write_atomic(&dir.join("status.json"), &serde_json::to_string_pretty(&starting)?)?;
             loop {
                 let (now, clock) = (now_ns(), std::time::Instant::now());
                 let before: Vec<i64> = grid.coins.iter().map(|run| run.state.cursor_ns).collect();
+                let cursors: std::collections::HashMap<String, i64> = grid.coins.iter().map(|run| (run.state.coin.clone(), run.state.cursor_ns)).collect();
                 let failures = grid.step(&hub, &store, |coin| {
                     let (target, published) = live_target(&hub, coin, now)?;
-                    Ok((until.map_or(target, |until| target.min(until)), published))
+                    // A follower far behind advances an hour a step, so the heartbeat keeps
+                    // coming while it catches up; a backtest takes whole days.
+                    Ok((until.map_or(target.min(cursors[coin] + HOUR), |until| target.min(until)), published))
                 })?;
                 let advanced: Vec<i64> = grid.coins.iter().zip(&before).map(|(run, before)| run.state.cursor_ns - before).collect();
                 let states = grid.states();
