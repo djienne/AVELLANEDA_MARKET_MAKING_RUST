@@ -7,11 +7,14 @@ use avmm::run::grid::{self, live_target, write_atomic, Grid, Spec};
 use avmm::run::report::{self, Status};
 use avmm::run::screen::{screen, summary, MarketScreen};
 use avmm::store::obs::ObsStore;
-use avmm::time::{floor_to, format_iso, now_ns, parse_day, parse_iso, DAY, HOUR, MINUTE};
+use avmm::time::{floor_to, format_day, format_iso, now_ns, parse_day, parse_iso, DAY, HOUR, MINUTE};
 use clap::{Parser, Subcommand};
 use rayon::prelude::*;
 
 /// Avellaneda–Stoikov research market maker for Hyperliquid perps (paper only).
+/// A coin this far behind the hub, and not catching up, is unhealthy.
+const MAX_LAG: i64 = 15 * MINUTE;
+
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -33,8 +36,6 @@ enum Command {
         /// RFC 3339 cutoff; default now.
         #[arg(long)]
         asof: Option<String>,
-        #[arg(long, default_value_t = 50.0)]
-        stake: f64,
     },
     /// Rank perps by fee-net maker fill value on historical days: once over
     /// `--from/--split/--to`, or as a service with `--every-hours`.
@@ -93,9 +94,6 @@ enum Command {
         /// Stop at this UTC day, YYYY-MM-DD.
         #[arg(long)]
         until: Option<String>,
-        /// A coin this many minutes behind the hub, and not catching up, is unhealthy.
-        #[arg(long, default_value_t = 15)]
-        max_lag_minutes: i64,
         /// Coins advanced in parallel; default one per core.
         #[arg(long)]
         jobs: Option<usize>,
@@ -123,8 +121,8 @@ fn run_screen(hub: &Hub, store: &ObsStore, coins: &[String], (from, split, to): 
     }).collect();
     let markets: Vec<&MarketScreen> = results.iter().filter_map(|(_, r)| r.as_ref().ok()).collect();
     let errors: Vec<(&String, String)> = results.iter().filter_map(|(c, r)| Some((c, format!("{:#}", r.as_ref().err()?)))).collect();
-    let text = format!("Days {} to {} (holdout from {})\n\n{}\n{} markets screened, {} errors\n", &format_iso(from)[..10], &format_iso(to - DAY)[..10],
-                       &format_iso(split)[..10], summary(&markets), markets.len(), errors.len());
+    let text = format!("Days {} to {} (holdout from {})\n\n{}\n{} markets screened, {} errors\n", format_day(from), format_day(to - DAY),
+                       format_day(split), summary(&markets), markets.len(), errors.len());
     std::fs::create_dir_all(out)?;
     write_atomic(&out.join("markets.json"), &serde_json::to_string(&markets)?)?;
     write_atomic(&out.join("errors.json"), &serde_json::to_string_pretty(&errors)?)?;
@@ -143,9 +141,9 @@ fn main() -> Result<()> {
     let roots = cli.hub.clone();
     let hub = Hub::new(cli.hub);
     match cli.command {
-        Command::Calibrate { coin, asof, stake } => {
+        Command::Calibrate { coin, asof } => {
             let asof = asof.map_or(Ok(now_ns()), |text| parse_iso(&text))?;
-            println!("{}", serde_json::to_string_pretty(&estimate_hub(&hub, &coin, asof, stake)?)?);
+            println!("{}", serde_json::to_string_pretty(&estimate_hub(&hub, &coin, asof, avmm::model::quote::STAKE)?)?);
         }
         Command::Screen { from, split, to, coins, out, jobs, every_hours, days, holdout, preserve, preserve_coins } => {
             rayon::ThreadPoolBuilder::new().num_threads(jobs).build_global()?;
@@ -164,7 +162,7 @@ fn main() -> Result<()> {
                 write_atomic(&out.join("status.json"), &serde_json::to_string_pretty(&status)?)?;
                 match run_screen(&hub, &store, &coins, (to - days * DAY, to - holdout * DAY, to), &out) {
                     Ok((0, failed)) => status.problems.push(format!("no market could be screened ({failed} failed)")),
-                    Ok((markets, failed)) => status.notes.push(format!("{markets} markets screened through {}, {failed} failed (errors.json)", &format_iso(to - DAY)[..10])),
+                    Ok((markets, failed)) => status.notes.push(format!("{markets} markets screened through {}, {failed} failed (errors.json)", format_day(to - DAY))),
                     Err(error) => status.problems.push(format!("screen failed: {error:#}")),
                 }
                 if let (Some(target), Some(source)) = (&preserve, roots.first()) {
@@ -179,7 +177,7 @@ fn main() -> Result<()> {
                 std::thread::sleep(std::time::Duration::from_secs_f64(hours * 3600.0));
             }
         }
-        Command::Follow { dir, coins, from, shorts, spec, until, max_lag_minutes, jobs } => {
+        Command::Follow { dir, coins, from, shorts, spec, until, jobs } => {
             rayon::ThreadPoolBuilder::new().num_threads(jobs.unwrap_or(0)).build_global()?;
             let spec = match (spec, coins.is_empty(), from) {
                 (Some(path), ..) => Some(serde_json::from_str(&std::fs::read_to_string(&path).with_context(|| path.display().to_string())?)?),
@@ -204,7 +202,7 @@ fn main() -> Result<()> {
                 })?;
                 let advanced: Vec<i64> = grid.coins.iter().zip(&before).map(|(run, before)| run.state.cursor_ns - before).collect();
                 let states = grid.states();
-                let status = report::grid_status(&states, now_ns(), &failures, &advanced, max_lag_minutes * MINUTE);
+                let status = report::grid_status(&states, now_ns(), &failures, &advanced, MAX_LAG);
                 let text = report::text(&grid.spec, &states, &status, now_ns());
                 write_atomic(&dir.join("status.json"), &serde_json::to_string_pretty(&status)?)?;
                 write_atomic(&dir.join("report/index.html"), &report::html(&text))?;

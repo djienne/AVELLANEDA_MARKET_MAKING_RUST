@@ -25,7 +25,7 @@ use crate::calib::windows::window_depths;
 use crate::data::hub::Hub;
 use crate::hl::rules::{round_decimals, tick_size};
 use crate::store::obs::ObsStore;
-use crate::time::{format_iso, DAY, SECOND};
+use crate::time::{DAY, SECOND};
 
 pub const STAKE: f64 = 50.0;
 const MIN_FILLS: usize = 20;
@@ -113,7 +113,7 @@ pub fn screen(store: &ObsStore, hub: &Hub, coin: &str, days: &[i64], split_ns: i
     // Precision as of the last usable day (a cached day is read twice; that is cheap).
     let Some(market) = days.iter().rev().find_map(|&day| store.day(hub, coin, day).ok().flatten()).map(|obs| obs.market) else { bail!("No usable day") };
     let unit = 10f64.powf(-f64::from(market.sz_decimals));
-    let label = |day: i64| format_iso(day)[..10].to_string();
+    let label = crate::time::format_day;
     let reduced: Vec<_> = days.par_iter().map(|&day| {
         let obs = store.day(hub, coin, day).and_then(|obs| obs.context("No published books or trades in the day"))
             .map_err(|e| format!("{}: {e:#}", label(day)))?;
@@ -201,7 +201,7 @@ pub fn screen(store: &ObsStore, hub: &Hub, coin: &str, days: &[i64], split_ns: i
 }
 
 /// One side's chosen cell: the best selection lower bound, then that same cell's holdout.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct SidePick {
     pub d_bp: f64,
     pub horizon_s: i64,
@@ -214,7 +214,7 @@ pub struct SidePick {
 
 /// A market's chosen bid and ask cells. Their sum is not a tradable round trip (the sides
 /// are picked apart and exits are not tied to entries): it ranks markets, nothing more.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct Pick {
     pub coin: String,
     pub touch_bp: f64,

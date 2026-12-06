@@ -64,7 +64,7 @@ caches each coin's new day of observations (`runtime/obs`, which outlives the hu
 ```bash
 docker compose build            # also runs the unit checks
 docker compose up -d
-docker compose ps               # both services report healthy / unhealthy
+docker compose ps               # each service reports healthy / unhealthy
 docker compose exec avmm-grid avmm report --dir /data/grid
 docker compose exec avmm-grid2 avmm report --dir /data/grid2
 docker compose logs -f avmm-grid
@@ -129,6 +129,8 @@ docker compose -f compose.research.yml run --rm dev run --release -- \
 ```
 
 `follow --until` is the backtest: the same code path as the service, stopped at a date.
+For other cells, coins or scenarios, copy a grid's `spec.json`, edit it and start a new
+directory with `follow --dir <new> --spec <file>`.
 From PowerShell, container paths pass unchanged; Git Bash rewrites a leading `/`.
 
 ## What the checks establish
@@ -214,8 +216,9 @@ keeps those days).
   re-quote the side that filled. This is optimistic; weigh it when reading a candidate.
 - A decision needs the visible five levels to hold one position (both sides when
   two-sided); otherwise nothing is sent, also for a protective exit, until they do. The
-  `equity` rows count such decisions (`undecided`): on the thinnest coin, PURR, 0.02 % of
-  them flat/long and 0.07 % two-sided in a week. A marketable order that does not fully
+  `equity` rows count such decisions (`undecided`), blocked protective exits included.
+  Over the 64 days of the backfill the most were on HYPE: 498 flat/long and 1,556
+  two-sided, of 24 million decisions by its 66 accounts. A marketable order that does not fully
   execute rests at its limit until the next decision. Likewise, while the stake buys
   less than the venue's minimum at the current price the model quotes nothing, not even
   an exit for a position it holds; the stop and the 30-minute limit still close it.

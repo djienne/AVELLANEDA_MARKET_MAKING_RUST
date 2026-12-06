@@ -170,7 +170,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arrow-array",
- "arrow-schema",
  "bytes",
  "chrono",
  "clap",

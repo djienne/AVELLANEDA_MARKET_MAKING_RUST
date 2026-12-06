@@ -14,7 +14,7 @@ use super::parquet;
 use crate::calib::day::{observe_day, DayObs};
 use crate::calib::grid::{clocks, TradeObs};
 use crate::data::hub::{coin_key, Hub, Market};
-use crate::time::{format_iso, now_ns, DAY, HOUR, SECOND};
+use crate::time::{now_ns, DAY, HOUR, SECOND};
 
 pub struct ObsStore {
     root: PathBuf,
@@ -30,7 +30,7 @@ impl ObsStore {
     }
 
     fn path(&self, table: &str, coin: &str, day_ns: i64) -> PathBuf {
-        self.root.join(table).join(coin_key(coin)).join(format!("{}.parquet", &format_iso(day_ns)[..10]))
+        self.root.join(table).join(coin_key(coin)).join(format!("{}.parquet", crate::time::format_day(day_ns)))
     }
 
     /// The cached day, or observe it from the hub and cache it once it is complete

@@ -1,6 +1,6 @@
 //! Native Hyperliquid public frames.
 //!
-//! The same structs parse hub Parquet payloads and hub WebSocket frames: unknown keys
+//! The structs parse the payloads the hub archives: unknown keys
 //! (`channel`, `coin`, the hub's `_hub` reference) are ignored. Prices and sizes arrive
 //! as decimal strings and are parsed with correct rounding, as Python's `float()` does.
 use serde::{Deserialize, Deserializer};
@@ -32,7 +32,6 @@ pub struct Level {
 /// `l2Book`: `levels[0]` bids (best first), `levels[1]` asks (best first).
 #[derive(Deserialize)]
 pub struct L2Book {
-    pub time: i64,
     pub levels: [Vec<Level>; 2],
 }
 

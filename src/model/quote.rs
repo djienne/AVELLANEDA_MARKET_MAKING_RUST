@@ -11,7 +11,7 @@
 //!
 //! The reference mid and the arrival coefficients are frozen over the horizon; the variance
 //! evolves. Fill probabilities are a public-data proxy, not a queue model.
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::calib::grid::MAX_AGE;
@@ -62,20 +62,6 @@ pub fn validate_book(book: &Book, now_ns: i64) -> Result<f64> {
     }
     ensure!(book.bids.px[0] < book.asks.px[0], "Crossed order book");
     Ok((book.bids.px[0] + book.asks.px[0]) / 2.0)
-}
-
-/// Proceeds after the fee, and the limit price, of selling `quantity` into the visible bids.
-pub fn liquidation(book: &Book, quantity: f64, fee: f64) -> Result<(f64, f64)> {
-    let (mut remaining, mut gross) = (quantity, 0.0);
-    for i in 0..book.bids.n {
-        let fill = book.bids.sz[i].min(remaining);
-        gross += fill * book.bids.px[i];
-        remaining -= fill;
-        if remaining < 1e-12 {
-            return Ok((gross * (1.0 - fee), book.bids.px[i]));
-        }
-    }
-    bail!("Insufficient visible liquidation depth")
 }
 
 /// Candidate quote prices, ascending: on the tick grid, from the touch (or the nearest

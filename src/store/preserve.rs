@@ -5,10 +5,9 @@
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
-use chrono::NaiveDate;
 
 use crate::data::hub::coin_key;
-use crate::time::HOUR;
+use crate::time::{parse_day, HOUR};
 
 const STREAMS: [&str; 5] = ["l2_fast", "trades", "activeAssetCtx", "funding", "metadata"];
 
@@ -25,8 +24,7 @@ pub fn preserve(source: &Path, target: &Path, coins: &[String], before_ns: i64) 
         for stream in STREAMS {
             let relative = Path::new("events").join(coin_key(coin)).join(stream);
             for date_dir in entries(&source.join(&relative)) {
-                let Some(day) = date_dir.file_name().and_then(|n| NaiveDate::parse_from_str(n.to_str()?, "%Y-%m-%d").ok()) else { continue };
-                let day_ns = day.and_hms_opt(0, 0, 0).context("midnight")?.and_utc().timestamp() * 1_000_000_000;
+                let Some(day_ns) = date_dir.file_name().and_then(|n| parse_day(n.to_str()?).ok()) else { continue };
                 for hour_dir in entries(&date_dir) {
                     let Some(hour) = hour_dir.file_name().and_then(|n| n.to_str()?.parse::<i64>().ok()) else { continue };
                     let present: Vec<_> = entries(&hour_dir).into_iter().filter(|p| p.extension().is_some_and(|e| e == "parquet")).collect();

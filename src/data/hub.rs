@@ -13,14 +13,13 @@ use anyhow::{bail, ensure, Context, Result};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::Array;
-use chrono::NaiveDate;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ProjectionMask;
 
 use serde::{Deserialize, Serialize};
 
 use crate::hl::messages::{AssetCtx, Frame, Funding as FundingMsg, L2Book, Level, Trade as TradeMsg};
-use crate::time::{DAY, HOUR};
+use crate::time::{parse_day, DAY, HOUR};
 
 /// Levels kept per side. The fast feed (`l2_fast`) carries at most five.
 /// Ceiling: reading `l2_slow` (20 levels) needs a larger DEPTH or a second type.
@@ -36,7 +35,6 @@ pub fn parse_event_id(text: &str) -> Result<EventId> {
 
 /// One archived frame, borrowed from its Parquet batch.
 pub struct Row<'a> {
-    pub id: EventId,
     pub exchange_ms: Option<i64>,
     pub received_ns: i64,
     pub payload: &'a str,
@@ -176,8 +174,7 @@ impl Hub {
             }
             present = true;
             for date_dir in list(&base)? {
-                let Some(date) = name(&date_dir).and_then(|n| NaiveDate::parse_from_str(n, "%Y-%m-%d").ok()) else { continue };
-                let day_ms = date.and_hms_opt(0, 0, 0).context("midnight")?.and_utc().timestamp_millis();
+                let Some(day_ms) = name(&date_dir).and_then(|n| parse_day(n).ok()).map(|day_ns| day_ns / 1_000_000) else { continue };
                 if day_ms + 86_400_000 < start_ms || day_ms > end_ms {
                     continue;
                 }
@@ -190,7 +187,7 @@ impl Hub {
                     }
                     // A file another root already gave (a preserved copy of the same hour) is read once.
                     let files: Vec<PathBuf> = list(&hour_dir)?.into_iter().filter(|p| p.extension().is_some_and(|e| e == "parquet"))
-                        .filter(|p| known.insert((date, hour, p.file_name().map(std::ffi::OsStr::to_os_string)))).collect();
+                        .filter(|p| known.insert((day_ms, hour, p.file_name().map(std::ffi::OsStr::to_os_string)))).collect();
                     let started = |p: &PathBuf| name(p)?.split_once('-')?.0.parse::<i64>().ok();
                     let mut starts: Vec<i64> = files.iter().filter_map(started).collect();
                     starts.sort_unstable();
@@ -375,7 +372,7 @@ fn read(file: bytes::Bytes, seen: &mut HashSet<EventId>, visit: &mut impl FnMut(
         for i in 0..batch.num_rows() {
             let id = parse_event_id(ids.value(i))?;
             if seen.insert(id) {
-                let row = Row { id, exchange_ms: exchange.is_valid(i).then(|| exchange.value(i)),
+                let row = Row { exchange_ms: exchange.is_valid(i).then(|| exchange.value(i)),
                                 received_ns: received.value(i), payload: payloads.value(i) };
                 visit(&row).with_context(|| format!("event {}", ids.value(i)))?;
             }

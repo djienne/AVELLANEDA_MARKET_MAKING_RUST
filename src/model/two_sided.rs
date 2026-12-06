@@ -24,7 +24,7 @@
 //! reference decisions agree to rounding).
 use anyhow::{bail, Result};
 
-use super::quote::{arrival, candidates, interp, liquidation, step_variance, target_size, validate_book, Policy};
+use super::quote::{arrival, candidates, interp, step_variance, target_size, validate_book, Policy};
 use crate::calib::intensity::Intensity;
 use crate::calib::params::{Params, STEP};
 use crate::data::hub::Book;
@@ -42,28 +42,21 @@ pub struct Quotes {
     pub value: f64,
 }
 
-/// Cost after the fee, and the limit price, of buying `quantity` from the visible asks.
-pub fn cover(book: &Book, quantity: f64, fee: f64) -> Result<(f64, f64)> {
-    let (mut remaining, mut gross) = (quantity, 0.0);
-    for i in 0..book.asks.n {
-        let fill = book.asks.sz[i].min(remaining);
-        gross += fill * book.asks.px[i];
+/// Cash received (negative: paid) after the fee, and the limit price, of closing
+/// `position` (signed) into the visible book: a long sells into the bids, a short buys
+/// from the asks.
+pub fn close_out(book: &Book, position: f64, fee: f64) -> Result<(f64, f64)> {
+    let (side, sign) = if position > 0.0 { (&book.bids, 1.0) } else { (&book.asks, -1.0) };
+    let (mut remaining, mut gross) = (position.abs(), 0.0);
+    for i in 0..side.n {
+        let fill = side.sz[i].min(remaining);
+        gross += fill * side.px[i];
         remaining -= fill;
         if remaining < 1e-12 {
-            return Ok((gross * (1.0 + fee), book.asks.px[i]));
+            return Ok((sign * gross * (1.0 - sign * fee), side.px[i]));
         }
     }
     bail!("Insufficient visible liquidation depth")
-}
-
-/// Cash received (negative: paid) after the fee, and the limit price, of closing
-/// `position` (signed) into the visible book.
-pub fn close_out(book: &Book, position: f64, fee: f64) -> Result<(f64, f64)> {
-    if position > 0.0 {
-        liquidation(book, position, fee)
-    } else {
-        cover(book, -position, fee).map(|(paid, price)| (-paid, price))
-    }
 }
 
 /// One side's candidates for one quantity: fill probability within a step, expected
@@ -116,8 +109,8 @@ struct Problem<'a> {
 /// `a`. An entry is (fill probability, own gain); "none" is (0, 0).
 ///
 /// For a given `j` the best `i` maximizes gain + t x probability with t = c a_j.0: a
-/// vertex of the upper convex hull of the points (probability, gain), found by bisection
-/// on the hull's falling slopes. On ties the smaller probability wins, then the first `j`.
+/// vertex of the upper convex hull of the points (probability, gain), found by walking
+/// along the hull's falling slopes. On ties the smaller probability wins, then the first `j`.
 /// `rising` lists `b` by rising probability.
 fn best_pair(b: &[(f64, f64)], rising: &[usize], a: &[(f64, f64)], c: f64) -> (Option<usize>, Option<usize>, f64) {
     let point = |i: Option<usize>| i.map_or((0.0, 0.0), |i| b[i]);
@@ -203,7 +196,7 @@ fn solve(p: &Problem) -> (Choice, f64) {
         let risk = 0.5 * p.gamma * (p.quantity * p.quantity) * p.variance[i];
         let funding = if funding_due { p.quantity * p.mid * p.funding_rate } else { 0.0 };
         let (bid, ask, value) = match &p.ask {
-            // Flat/long: the best bid against waiting, the first on a tie (as `quote.rs`).
+            // Flat/long: the best bid against waiting, the first on a tie (as `quote_model.py`).
             None => {
                 let (b, (mut best, mut pick)) = (&p.bid, (stay, None));
                 for k in 0..b.p.len() {
@@ -249,12 +242,12 @@ pub fn decide(p: &Params, policy: &Policy, book: &Book, now_ns: i64, position: f
     let buys = |q: f64| Leg { p: &pb, o: &ob, value: bid.iter().map(|b| q * (mid - b + markout(*b, &p.intensity.bid)) - fee * q * b).collect() };
     let sells = |q: f64| Leg { p: &pa, o: &oa, value: ask.iter().map(|a| q * (a - mid + markout(*a, &p.intensity.ask)) - fee * q * a).collect() };
     let long = |q: f64, limit: usize| -> Result<(Inventory, f64)> {
-        let (proceeds, price) = liquidation(book, q, market.taker_fee)?;
+        let (proceeds, price) = close_out(book, q, market.taker_fee)?;
         Ok((Inventory { sign: 1.0, quantity: q, cost: q * mid - proceeds, exit: sells(q), limit }, price))
     };
     let short = |q: f64, limit: usize| -> Result<(Inventory, f64)> {
-        let (paid, price) = cover(book, q, market.taker_fee)?;
-        Ok((Inventory { sign: -1.0, quantity: q, cost: paid - q * mid, exit: buys(q), limit }, price))
+        let (received, price) = close_out(book, -q, market.taker_fee)?;
+        Ok((Inventory { sign: -1.0, quantity: q, cost: -received - q * mid, exit: buys(q), limit }, price))
     };
     let mut inventories = vec![long(target, usize::MAX)?.0];
     if shorts {

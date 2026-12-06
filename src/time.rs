@@ -35,6 +35,11 @@ pub fn format_iso(t_ns: i64) -> String {
     DateTime::<Utc>::from_timestamp_nanos(t_ns).to_rfc3339_opts(SecondsFormat::AutoSi, false)
 }
 
+/// The UTC day of an instant, `YYYY-MM-DD`.
+pub fn format_day(t_ns: i64) -> String {
+    format_iso(t_ns)[..10].to_string()
+}
+
 /// serde adapter: nanoseconds in memory, RFC 3339 in JSON.
 pub mod iso {
     use serde::{Deserialize, Deserializer, Serializer};

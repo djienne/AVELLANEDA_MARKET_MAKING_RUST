@@ -27,7 +27,7 @@ use crate::sim::account::{run, Account, Config, Latency, Queue, Strategy};
 use crate::sim::tape::{prepare, FundingSource, Market, Schedule, Span, LATE};
 use crate::store::journal::Journal;
 use crate::store::obs::ObsStore;
-use crate::time::{floor_to, format_iso, DAY, HOUR, MINUTE, SECOND};
+use crate::time::{floor_to, DAY, HOUR, MINUTE, SECOND};
 
 const REFIT: i64 = 15 * MINUTE;
 /// A refit becomes usable this long after its data cutoff.
@@ -127,7 +127,7 @@ impl Spec {
         let queues = [("pessimistic", Queue::RiskAverse, true), ("central", Queue::PowerProb(2.0), false), ("optimistic", Queue::FrontOfQueue, false)];
         let scenarios = queues.iter().flat_map(|(q, queue, book_fills)| latencies.iter().map(move |(l, latency)|
             Scenario { name: format!("{q}_{l}"), queue: *queue, latency: *latency, book_fills: *book_fills })).collect();
-        Self { coins, start: start.into(), created: format_iso(crate::time::now_ns())[..10].to_string(), stake: STAKE, cells, scenarios }
+        Self { coins, start: start.into(), created: crate::time::format_day(crate::time::now_ns()), stake: STAKE, cells, scenarios }
     }
 
     /// Distinct markout horizons; index 0 is always the 15-s reference.

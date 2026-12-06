@@ -15,10 +15,10 @@ use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
 use arrow_array::{ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
-use chrono::DateTime;
 use serde_json::{Map, Value};
 
 use super::parquet;
+use crate::time::format_day;
 
 pub struct Journal {
     dir: PathBuf,
@@ -38,10 +38,6 @@ fn entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(error).with_context(|| dir.display().to_string()),
     }
-}
-
-fn date(day_ns: i64) -> String {
-    DateTime::from_timestamp_nanos(day_ns).format("%Y-%m-%d").to_string()
 }
 
 /// Rows of one JSON-lines file as columns. A column is text, boolean, integer or float by
@@ -101,7 +97,7 @@ impl Journal {
     }
 
     pub fn append(&mut self, table: &str, day_ns: i64, line: &str) -> Result<()> {
-        let key = format!("{table}/{}.jsonl", date(day_ns));
+        let key = format!("{table}/{}.jsonl", format_day(day_ns));
         if !self.open.contains_key(&key) {
             let path = self.dir.join(&key);
             std::fs::create_dir_all(path.parent().context("journal directory")?)?;
@@ -129,7 +125,7 @@ impl Journal {
     /// written whole, once, before its journal file goes, and never replaced: after a crash
     /// the same work may write some of the day's lines again, and they are already in it.
     pub fn close_days_before(&mut self, day_ns: i64) -> Result<()> {
-        let today = date(day_ns);
+        let today = format_day(day_ns);
         for key in self.lengths.keys().filter(|key| key.split_once('/').is_some_and(|(_, file)| file < today.as_str())).cloned().collect::<Vec<_>>() {
             if let Some(mut open) = self.open.remove(&key) {
                 open.flush()?;
@@ -138,7 +134,6 @@ impl Journal {
             let target = self.tables.join(table).join(format!("date={}.parquet", file.trim_end_matches(".jsonl")));
             if let Some(batch) = columns(&std::fs::read_to_string(&path)?)?.filter(|_| !target.is_file()) {
                 let delta: Vec<&str> = batch.schema_ref().fields().iter().map(|f| f.name().as_str()).filter(|name| name.ends_with("_ns")).collect();
-                std::fs::create_dir_all(target.parent().context("table directory")?)?;
                 parquet::write(&target, &batch, &delta, &[])?;
             }
             std::fs::remove_file(&path)?;

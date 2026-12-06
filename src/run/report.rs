@@ -27,7 +27,7 @@ const MIN_TRIPS: u32 = 100;
 /// decision instants. Darker days keep their P&L in the statistics (it leans to zero).
 const MIN_OBSERVED: f64 = 0.9;
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct Line {
     pub coin: String,
     pub cell: String,
