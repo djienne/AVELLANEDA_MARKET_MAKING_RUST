@@ -210,9 +210,10 @@ impl Window {
     /// (rows known to be published) at most an hour at a time. Books older than
     /// `books_from_ns` are kept as tops only. A failed read changes nothing.
     fn ensure(&mut self, hub: &Hub, coin: &str, need_ns: i64, limit_ns: i64, books_from_ns: i64) -> Result<()> {
+        let hub = hub.by_receipt();
         while self.loaded_ns < need_ns {
             let until = need_ns.max(limit_ns.min(floor_to(self.loaded_ns, HOUR) + HOUR));
-            let (from_ms, to_ms, fresh) = (self.loaded_ns / 1_000_000, until / 1_000_000, self.loaded_ns..until);
+            let (from_ms, to_ms, fresh) = (self.loaded_ns / 1_000_000, (until + 999_999) / 1_000_000, self.loaded_ns..until);
             let (books, trades, contexts) = (hub.books(coin, from_ms, to_ms)?, hub.trades(coin, from_ms, to_ms)?, hub.contexts(coin, from_ms, to_ms)?);
             for book in books.into_iter().filter(|b| fresh.contains(&b.received_ns)) {
                 self.tops.push(Top::from(&book));

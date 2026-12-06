@@ -6,7 +6,6 @@
 //! `compact-*.parquet`, and both can coexist briefly, so events are deduplicated on
 //! `event_id`. The reference reader is the hub's `hl_reader.py`.
 use std::collections::HashSet;
-use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -130,11 +129,21 @@ fn side(levels: &[Level], bid: bool) -> Result<Side> {
 /// One or more archive roots with the hub layout (the live hub mount, preserved copies).
 pub struct Hub {
     roots: Vec<PathBuf>,
+    /// Open only the receipt hours a range touches (see `by_receipt`).
+    exact: bool,
 }
 
 impl Hub {
     pub fn new(roots: Vec<PathBuf>) -> Self {
-        Self { roots }
+        Self { roots, exact: false }
+    }
+
+    /// A reader for callers that select rows by receipt time. Rows live in the hour they
+    /// were received in, so only the hours the range touches are opened. The default also
+    /// opens the hour before and the hour after, for callers that select by exchange
+    /// time: an event can be received in the next hour.
+    pub fn by_receipt(&self) -> Self {
+        Self { roots: self.roots.clone(), exact: true }
     }
 
     /// Perp coins in the archive. Spot `@n` markets, pairs and namespaced (builder) markets,
@@ -174,7 +183,8 @@ impl Hub {
                 for hour_dir in list(&date_dir)? {
                     let Some(hour) = name(&hour_dir).and_then(|n| n.parse::<i64>().ok()) else { continue };
                     let hour_ms = day_ms + hour * 3_600_000;
-                    if hour_ms + 3_600_000 < start_ms || hour_ms > end_ms {
+                    let pad = if self.exact { -1 } else { 0 };
+                    if hour_ms + 3_600_000 + pad < start_ms || hour_ms - pad > end_ms {
                         continue;
                     }
                     // A file another root already gave (a preserved copy of the same hour) is read once.
@@ -222,13 +232,15 @@ impl Hub {
                     mut visit: impl FnMut(&Row) -> Result<()>) -> Result<()> {
         let mut seen = HashSet::new();
         for path in self.files(coin, stream, start_ms, end_ms)? {
-            match File::open(&path) {
-                Ok(file) => read(file, &mut seen, &mut visit).with_context(|| path.display().to_string())?,
+            // A file is read whole, then decoded: the archive sits on a network-like mount
+            // (9p on this PC) where the decoder's many small reads cost a round trip each.
+            match std::fs::read(&path) {
+                Ok(bytes) => read(bytes.into(), &mut seen, &mut visit).with_context(|| path.display().to_string())?,
                 // The hub compacted this hour after it was listed: its rows are in compact-*.
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     let parent = path.parent().context("partition directory")?;
                     for compact in list(parent)?.into_iter().filter(|p| name(p).is_some_and(|n| n.starts_with("compact-") && n.ends_with(".parquet"))) {
-                        read(File::open(&compact)?, &mut seen, &mut visit).with_context(|| compact.display().to_string())?;
+                        read(std::fs::read(&compact)?.into(), &mut seen, &mut visit).with_context(|| compact.display().to_string())?;
                     }
                 }
                 Err(error) => return Err(error).with_context(|| path.display().to_string()),
@@ -334,7 +346,7 @@ fn list(directory: &Path) -> Result<Vec<PathBuf>> {
     Ok(entries)
 }
 
-fn read(file: File, seen: &mut HashSet<EventId>, visit: &mut impl FnMut(&Row) -> Result<()>) -> Result<()> {
+fn read(file: bytes::Bytes, seen: &mut HashSet<EventId>, visit: &mut impl FnMut(&Row) -> Result<()>) -> Result<()> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
     let mask = ProjectionMask::columns(builder.parquet_schema(), ["event_id", "exchange_ms", "received_ns", "payload"]);
     for batch in builder.with_projection(mask).build()? {
@@ -386,6 +398,27 @@ mod tests {
         assert_eq!(listed(60_000).len(), 3, "the first part ended exactly at the start");
         assert_eq!(listed(90_000), ["120000000000-a.parquet", "60000000000-a.parquet", "compact-1.parquet"]);
         assert_eq!(listed(10 * 60_000), ["120000000000-a.parquet", "compact-1.parquet"], "the last part may still receive rows");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A receipt-time range of exactly one hour opens that hour; the default reader also
+    /// opens its neighbours.
+    #[test]
+    fn a_receipt_range_opens_only_the_hours_it_touches() {
+        let root = std::env::temp_dir().join(format!("avmm-hours-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for hour in ["00", "01", "02"] {
+            let directory = root.join("events/X/trades/1970-01-01").join(hour);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("compact-1.parquet"), b"").unwrap();
+        }
+        let hub = Hub::new(vec![root.clone()]);
+        let hours = |hub: &Hub, start_ms: i64, end_ms: i64| -> Vec<String> {
+            hub.files("X", "trades", start_ms, end_ms).unwrap().iter().map(|p| name(p.parent().unwrap()).unwrap().to_string()).collect()
+        };
+        assert_eq!(hours(&hub, 3_600_000, 7_200_000), ["00", "01", "02"]);
+        assert_eq!(hours(&hub.by_receipt(), 3_600_000, 7_200_000), ["01"]);
+        assert_eq!(hours(&hub.by_receipt(), 3_599_999, 7_200_001), ["00", "01", "02"]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
