@@ -75,8 +75,8 @@ every coin; PAXG abstains; the best line is PUMP `rho0.1` flat/long, +3.1 USDC o
 days at 2.6 trips a day, inconclusive. Both grids were created on 2026-12-06, so their
 forward test starts on 2026-12-07 and cannot decide anything before 2026-12-21.
 `runtime/grid_check` is the flat/long ledger before the two Codex reviews' fixes
-(`runtime/codex_review*_20261206.md`): the fixes moved 0.3 % of the round trips and
-0.2 USDC of 1,547 in total.
+(`runtime/codex_review*_20261206.md`): fills differ on 56 of 63 days, and the totals by
+152 round trips of 50,287 and 0.2 USDC of 1,547.
 
 ## Code and delivery
 
