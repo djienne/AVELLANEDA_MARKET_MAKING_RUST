@@ -67,6 +67,17 @@ For the services: `docker compose build`, `docker compose up -d`, then `docker c
   single decision (the pattern of the Python repo's `FROZEN.md`), not to trade.
 - Cells that abstain or lose are results. Do not tune cells until one looks profitable.
 
+Backfill of 2026-12-06 (Oct 3 – Dec 5, 64 days, 6 coins x 11 cells, judging scenario):
+no candidate in either grid. Flat/long: 8,224 round trips, -275 USDC (-6.7 bp per trip);
+two-sided: 10,226 round trips, -322 USDC (-6.3 bp per trip), so quoting both sides trades
+a quarter more at the same loss per trip. `no_markout` cells are stopped within days on
+every coin; PAXG abstains; the best line is PUMP `rho0.1` flat/long, +3.1 USDC over 63
+days at 2.6 trips a day, inconclusive. Both grids were created on 2026-12-06, so their
+forward test starts on 2026-12-07 and cannot decide anything before 2026-12-21.
+`runtime/grid_check` is the flat/long ledger before the two Codex reviews' fixes
+(`runtime/codex_review*_20261206.md`): the fixes moved 0.3 % of the round trips and
+0.2 USDC of 1,547 in total.
+
 ## Code and delivery
 
 - Four-space indentation, snake_case, uppercase constants. Smallest correct diff; reuse
