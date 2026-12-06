@@ -438,7 +438,7 @@ impl CoinRun {
                 lines.push(("equity", json!({"coin": coin, "cell": cell, "scenario": scenario, "time_ns": end, "cash": account.cash,
                     "liquidation_pnl": account.liquidation_pnl, "quantity": account.quantity, "fees": account.fees, "funding": account.funding_paid,
                     "max_drawdown": account.max_drawdown, "placed": account.placed, "cancelled": account.cancelled, "rejected": account.rejected,
-                    "gaps": account.gap_events, "swept": account.swept,
+                    "gaps": account.gap_events, "swept": account.swept, "undecided": account.undecided,
                     // Text also when empty: a column of nulls would be typed as numbers that day.
                     "stopped": account.trial.stopped.as_deref().unwrap_or("")}).to_string()));
             }

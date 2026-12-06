@@ -138,11 +138,19 @@ fn best_pair(b: &[(f64, f64)], rising: &[usize], a: &[(f64, f64)], c: f64) -> (O
         hull.push(Some(i));
     }
     let slopes: Vec<f64> = hull.windows(2).map(|w| (point(w[1]).1 - point(w[0]).1) / (point(w[1]).0 - point(w[0]).0)).collect();
-    let (mut best, mut pick) = (f64::NEG_INFINITY, (None, None));
+    let (mut best, mut pick, mut at) = (f64::NEG_INFINITY, (None, None), 0);
     for j in std::iter::once(None).chain((0..a.len()).map(Some)) {
         let (pa, gain) = j.map_or((0.0, 0.0), |j| a[j]);
         let t = c * pa;
-        let i = hull[slopes.partition_point(|slope| slope + t > 0.0)];
+        // The vertex where the falling slopes pass -t. Neighbouring asks have neighbouring
+        // t, so walk there from the last vertex instead of bisecting (half the time of a decision).
+        while at < slopes.len() && slopes[at] + t > 0.0 {
+            at += 1;
+        }
+        while at > 0 && slopes[at - 1] + t <= 0.0 {
+            at -= 1;
+        }
+        let i = hull[at];
         let total = gain + point(i).1 + t * point(i).0;
         if total > best {
             (best, pick) = (total, (i, j));

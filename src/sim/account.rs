@@ -212,6 +212,10 @@ pub struct Account {
     /// Fills from a book that came through a resting order (see `Config::book_fills`).
     #[serde(default)]
     pub swept: u64,
+    /// Decisions the policy could not make on a current book and valid parameters: the
+    /// visible depth cannot hold one position, or the forecast does not reach.
+    #[serde(default)]
+    pub undecided: u64,
 }
 
 fn event_ns(book: &Book) -> i64 {
@@ -259,7 +263,7 @@ impl Account {
                pending_cancel: false, first_fill: None, cycle_cash: 0.0, cycle_notional: 0.0, cooldown_ns: 0, closed_pending: false,
                cycle_uncertain: false, force_gap_exit: false, trial: Trial::default(), paused: false, rng: cfg.seed, fills: Vec::new(),
                cycles: Vec::new(), errors: BTreeSet::new(), gap_events: 0, liquidation_pnl: None, peak_pnl: 0.0, max_drawdown: 0.0,
-               placed: 0, cancelled: 0, rejected: 0, swept: 0 }
+               placed: 0, cancelled: 0, rejected: 0, swept: 0, undecided: 0 }
     }
 
     fn params<'a>(&self, m: &'a Market) -> Option<&'a Params> {
@@ -437,7 +441,10 @@ impl Account {
         let Ok(quotes) = (match self.cfg.strategy {
             Strategy::Model(policy) => decide(params, &policy, book, at, self.quantity, remaining, self.cfg.shorts),
             Strategy::FixedQuote => fixed_quote(params, book, self.quantity, remaining, self.cfg.shorts),
-        }) else { return Vec::new() };
+        }) else {
+            self.undecided += 1;
+            return Vec::new();
+        };
         let quote = |buy: bool, price: Option<f64>| price.map(|price| (buy, price, quotes.quantity, true));
         [quote(true, quotes.bid), quote(false, quotes.ask), quotes.liquidate.map(close)].into_iter().flatten().collect()
     }
