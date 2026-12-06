@@ -105,36 +105,44 @@ fn clustered(values: &[f64], days: &[usize]) -> (f64, f64, usize) {
 }
 
 /// Screen one market over `days` (UTC midnights); days before `split_ns` are selection days.
+/// Days are reduced to their windows one at a time, so memory is one day per thread.
 pub fn screen(store: &ObsStore, hub: &Hub, coin: &str, days: &[i64], split_ns: i64) -> Result<MarketScreen> {
-    let loaded: Vec<_> = days.par_iter().map(|&day| store.day(hub, coin, day).map_err(|e| format!("{}: {e:#}", &format_iso(day)[..10]))).collect();
-    let (mut observed, mut skipped) = (Vec::new(), Vec::new());
-    for day in loaded {
-        match day {
-            Ok(obs) => observed.push(obs),
-            Err(reason) => skipped.push(reason),
-        }
-    }
-    let Some(market) = observed.last().map(|obs| obs.market.clone()) else { bail!("No usable day") };
+    // Precision as of the last usable day (a cached day is read twice; that is cheap).
+    let Some(market) = days.iter().rev().find_map(|&day| store.day(hub, coin, day).ok()).map(|obs| obs.market) else { bail!("No usable day") };
     let unit = 10f64.powf(-f64::from(market.sz_decimals));
-    let (mut sample, mut halves) = (Sample::default(), Vec::new());
-    for (index, obs) in observed.iter().enumerate() {
-        let (day, end) = (obs.day_ns, obs.day_ns + DAY);
+    let label = |day: i64| format_iso(day)[..10].to_string();
+    let reduced: Vec<_> = days.par_iter().map(|&day| {
+        let obs = store.day(hub, coin, day).map_err(|e| format!("{}: {e:#}", label(day)))?;
+        let end = day + DAY;
         let quantity = round_decimals((STAKE / obs.median_mid / unit).floor().max(1.0) * unit, market.sz_decimals);
-        let grid = MidGrid { start_ns: day, step_ns: SECOND, mid: obs.mid.clone() };
-        let trades: Vec<TradeObs> = obs.trades.iter().copied().filter(|t| t.event_ns.max(t.received_ns) <= end).collect();
-        let w = match window_depths(&grid, &trades, day, end, quantity, WINDOW_SECONDS) {
-            Ok(w) => w,
-            Err(e) => { skipped.push(format!("{}: {e:#}", &format_iso(day)[..10])); continue }
+        let grid = MidGrid { start_ns: day, step_ns: SECOND, mid: obs.mid };
+        let trades: Vec<TradeObs> = obs.trades.into_iter().filter(|t| t.event_ns.max(t.received_ns) <= end).collect();
+        let windows = window_depths(&grid, &trades, day, end, quantity, WINDOW_SECONDS).map_err(|e| format!("{}: {e:#}", label(day))).map(|w| {
+            let moves = HORIZONS.map(|horizon| w.start_ns.iter().zip(&w.mid).map(|(t, mid)| grid.at(t + horizon * SECOND) - mid).collect::<Vec<f64>>());
+            (w, moves)
+        });
+        Ok::<_, String>((day, obs.median_half_spread_bp, windows))
+    }).collect();
+    let (mut sample, mut halves, mut observed, mut skipped) = (Sample::default(), Vec::new(), Vec::new(), Vec::new());
+    for day in reduced {
+        let (day_ns, half, windows) = match day {
+            Ok(day) => day,
+            Err(reason) => { skipped.push(reason); continue }
         };
-        for (slot, horizon) in sample.moves.iter_mut().zip(HORIZONS) {
-            slot.extend(w.start_ns.iter().zip(&w.mid).map(|(t, mid)| grid.at(t + horizon * SECOND) - mid));
+        observed.push(day_ns);
+        let (w, moves) = match windows {
+            Ok(windows) => windows,
+            Err(reason) => { skipped.push(reason); continue }
+        };
+        for (slot, moves) in sample.moves.iter_mut().zip(moves) {
+            slot.extend(moves);
         }
         sample.second.extend(w.start_ns.iter().map(|t| t / SECOND));
-        sample.day.extend(std::iter::repeat_n(index, w.start_ns.len()));
+        sample.day.extend(std::iter::repeat_n(observed.len() - 1, w.start_ns.len()));
         sample.mid.extend(&w.mid);
         sample.depth[0].extend(&w.bid_depth);
         sample.depth[1].extend(&w.ask_depth);
-        halves.push(obs.median_half_spread_bp);
+        halves.push(half);
     }
     let touch = median(halves);
     ensure!(touch.is_finite(), "No two-sided book");
@@ -143,7 +151,7 @@ pub fn screen(store: &ObsStore, hub: &Hub, coin: &str, days: &[i64], split_ns: i
     let middle = median(sample.mid.clone());
     let fee = 1e4 * market.maker_fee;
     let tick_bp = 1e4 * tick_size(middle, market.sz_decimals)? / middle;
-    let selection = |row: usize| observed[sample.day[row]].day_ns < split_ns;
+    let selection = |row: usize| observed[sample.day[row]] < split_ns;
     let day_count = |wanted: bool| {
         let mut days: Vec<usize> = (0..sample.mid.len()).filter(|&row| selection(row) == wanted).map(|row| sample.day[row]).collect();
         days.dedup();

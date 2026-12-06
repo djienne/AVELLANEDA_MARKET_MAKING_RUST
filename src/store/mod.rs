@@ -2,3 +2,4 @@
 pub mod journal;
 pub mod obs;
 pub mod parquet;
+pub mod preserve;

@@ -75,6 +75,8 @@ fn follower_equals_backtest_and_days_are_independent() {
     let dir_b = fresh("follow");
     let mut b = Grid::open(&dir_b, Some(spec("2026-12-02"))).unwrap();
     backtest(&mut b, &hub, &store, resume);
+    assert!(Grid::open(&dir_b, None).is_err(), "a second writer on a grid is refused");
+    assert_eq!(avmm::run::grid::read(&dir_b).unwrap().1[0].cursor_ns, resume, "a reader needs no lock");
     drop(b);
     let mut b = Grid::open(&dir_b, None).unwrap();
     let (mut target, mut steps, mut seed) = (resume, 0, 12345u64);

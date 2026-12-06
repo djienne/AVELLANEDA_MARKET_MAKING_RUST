@@ -1,0 +1,149 @@
+# Avellaneda–Stoikov market maker for Hyperliquid perps, in Rust (paper only)
+
+A screener, a backtest and a dry-run grid for the constrained flat/long Avellaneda–Stoikov
+policy of the sibling Python project (`../AVELLANEDA_MARKET_MAKING_FREQTRADE`).
+
+It holds no keys, sends no orders and opens no exchange connection. Its only input is the
+public-data archive written by `../HYPERLIQUID_DATA` (mounted read-only). It never goes
+live by itself: it produces evidence for a person to decide on.
+
+| | |
+|---|---|
+| Folder | `AVELLANEDA_MARKET_MAKING_RUST` |
+| Compose project | `avellaneda-rust` (`docker-compose.yml`) |
+| Containers | `avmm_grid` (dry-run grid), `avmm_screen` (daily re-screen) |
+| Image | `avellaneda_market_making_rust:local`, built from `Dockerfile` |
+| Binary | `avmm` (`calibrate`, `screen`, `follow`, `report`, `health`) |
+| Ports | none; the report is a file, `runtime/grid/report/index.html` |
+
+## What runs
+
+**`avmm_grid`** advances simulated accounts through the hub archive, about two minutes
+behind the market, and resumes from its checkpoint after a restart. An account is one
+parameter cell under one execution scenario on one coin, with 50 USDC.
+
+- Cells vary one thing around the reference policy (gamma 2, 30-min planning horizon,
+  15-s markout, 15-min re-entry lock, cancel/replace every 15 s): the risk ratio rho
+  (0.1, 1, 10), the planning horizon (10, 60 min), the markout horizon (60, 300 s, none),
+  no re-entry lock, and keeping an unchanged quote.
+- Scenarios cross a queue model (pessimistic, PowerProb(2), front of queue) with a
+  latency measured on real orders (Tokyo, this PC). They are not hypotheses: they show how
+  much of a result is the execution assumption.
+- A cell is judged under the pessimistic queue at this PC's latency, on complete UTC days.
+  Every account is liquidated at 00:00 UTC, so days are separate observations.
+- rho is the model's risk penalty over the horizon in units of one maker fee. Gamma for a
+  rho cell is fixed per coin and day from the median realized volatility of the seven
+  days before, so the same rho means the same thing on a quiet and on a wild coin.
+- Parameters (A, k, markout, volatility) are refitted every 15 minutes from the previous
+  24 hours and used 15 s after their cutoff.
+
+**`avmm_screen`** runs once a day: it ranks every perp in the archive by the fee-net value
+of a maker fill at fixed distances (selection days, then a holdout it never chose on),
+caches each coin's new day of observations (`runtime/obs`, which outlives the hub's
+90-day retention), and mirrors the grid coins' raw archive hours into `preserved/`.
+
+## Start, stop, look
+
+```bash
+docker compose build            # also runs the unit checks
+docker compose up -d
+docker compose ps               # both services report healthy / unhealthy
+docker compose exec avmm-grid avmm report --dir /data/grid
+docker compose logs -f avmm-grid
+```
+
+Health is more than liveness: `avmm health` fails when the heartbeat stops, when a coin
+falls behind the hub without catching up, or when a coin cannot be read. The same block
+heads the report page. A grid far behind (first start, or after the fleet was stopped) is
+healthy while it is catching up; at the fleet's CPU share (0.1 core) that takes roughly
+45 minutes per missed day.
+
+The grid's coins and start day are fixed when it is created. To change them, give `--dir`
+a new directory; a grid refuses another specification, and a second process on the same
+directory.
+
+## Where things are
+
+```
+runtime/grid/spec.json            cells, scenarios, coins, start day, creation day
+runtime/grid/state.json           checkpoint: market state and every account
+runtime/grid/status.json          health
+runtime/grid/report/index.html    the report (reloads itself); summary.csv has every account
+runtime/grid/journal/<table>/<day>.jsonl          the open day, fsynced before each checkpoint
+runtime/grid/tables/<table>/date=<day>.parquet    closed days
+runtime/screen/latest/            summary.txt, markets.json, errors.json, status.json
+runtime/obs/                      per coin-day: one-second mids and trades (Parquet)
+preserved/events/...              archive hours of the grid coins, hub layout
+```
+
+Tables: `fills`, `cycles` (round trips), `equity` (every 15 min per account),
+`calibration` (every refit: A, k, markout, volatility, fit error, and their scale in
+ticks and steps), `days` (gamma of every cell that day). Parquet with zstd level 3 and
+delta-encoded timestamps; they read directly:
+
+```sql
+-- DuckDB
+select coin, cell, scenario, count(*) trips, sum(pnl) usdc
+from 'runtime/grid/tables/cycles/*.parquet' group by all order by usdc desc;
+```
+
+Days from the grid's creation day on were unknown when its coins and cells were chosen.
+The report shows them separately (`forward/day`); earlier days are a backtest.
+
+## Research commands
+
+One-off jobs use `compose.research.yml` (many cores, not part of the fleet):
+
+```bash
+docker compose -f compose.research.yml run --rm dev test --release
+docker compose -f compose.research.yml run --rm dev run --release -- calibrate MNT
+docker compose -f compose.research.yml run --rm dev run --release -- \
+  screen --from 2026-10-02 --split 2026-11-05 --to 2026-12-05 --out runtime/screen/mine
+docker compose -f compose.research.yml run --rm dev run --release -- \
+  follow --dir runtime/grid_try --coins MNT --from 2026-11-01 --until 2026-12-01
+```
+
+`follow --until` is the backtest: the same code path as the service, stopped at a date.
+From PowerShell, container paths pass unchanged; Git Bash rewrites a leading `/`.
+
+## What the checks establish
+
+| Check | Establishes |
+|---|---|
+| `golden_rules`, `golden_hub` | tick and lot rules, and the archive reader, equal the Python ones |
+| `golden_calib` | A, k, markout, volatility and gates equal Python's on three cases; the likelihood is never worse |
+| `golden_quote` | 1,794 decisions of the recursion equal Python's (action, price, value) |
+| `golden_screen` | the screen equals the saved Python screen |
+| `golden_replay::ledgers_match_python` | the paper exchange reproduces Python's replay fill by fill on 14 cells (558 fills) |
+| `golden_replay` (other two) | the grid's tape conventions give the same ledger except near late rows; each execution flag moves fills the way its definition says |
+| `grid` | a follower restarted mid-day and stepped irregularly equals one backtest; day 2 does not depend on day 1 |
+
+Fixtures come from the Python implementation (`golden/gen_*.py`, run in its image). The
+tests marked golden need the hub archive of 2026-12-02/03 for MNT and PAXG (`preserved/`
+keeps those days).
+
+## Model and simulation conventions
+
+- Fills come from public prints only: at our price once the queue ahead is consumed, or
+  through our price, never more than the print. No market impact, no hidden liquidity.
+- A decision sees only books already received; an order takes effect one latency later;
+  a cancelled order stays exposed until its cancellation does.
+- A row received more than 2 s after its exchange time takes effect at its receipt and is
+  counted late. An exchange time more than 1 s ahead of receipt is rejected and makes the
+  next 15 s uncertain. A book older than 2 s is stale.
+- Exposure during a capture gap forces an exit and marks the round trip unobservable.
+- Funding is the asset context's rate just before the hour on its oracle price (it equals
+  the settled rate in all 26 hours checked). The Python replay instead reports every hour
+  as missing, because archived settlements are stamped a few milliseconds past the hour.
+- An account stops for good after losing 10 USDC from its peak, liquidates a position
+  worth 1 % less than at entry, and holds at most 30 minutes.
+
+## Known limits
+
+- PowerProb(2) gives the pessimistic queue's fills for 15-s quotes: an order that joins at
+  the back has nothing behind it. It can differ only for kept quotes.
+- The planner has no holding-age state, so `plan60m` plans past the 30-min limit the
+  account still enforces.
+- Latency spread on this PC is assumed (0.25 log units); only its median was measured.
+- Not built: a live hub WebSocket feed (the follower reads the archive), two-sided
+  inventory, an address rate-limit budget, bootstrap intervals for A and k.

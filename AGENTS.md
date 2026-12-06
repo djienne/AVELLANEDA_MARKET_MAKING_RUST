@@ -1,0 +1,67 @@
+# Repository Guidelines
+
+Rust port of the constrained Avellaneda–Stoikov policy of `../AVELLANEDA_MARKET_MAKING_FREQTRADE`:
+screener, backtest and dry-run grid on Hyperliquid perps. Paper only. [README.md](README.md)
+has the identity table, commands, file layout and what each check establishes.
+
+## Hard rules
+
+- No keys, no signing code, no order or exchange connection in this repository. Its only
+  input is the hub archive (`../HYPERLIQUID_DATA/data/hub`, read-only). Do not add a
+  direct Hyperliquid feed or a second tick writer.
+- One writer per grid directory. `avmm_grid` owns `runtime/grid`; a second `follow` on it
+  is refused by a file lock. `report` and `health` only read. For experiments use another
+  `--dir`.
+- A grid's specification is frozen at creation (`spec.json`). Changing cells, coins or the
+  start day means a new directory, never an edit: the ledger would mix two experiments.
+- The Python implementation is the reference for the ported parts. Fixtures are generated
+  from it (`golden/gen_*.py`, run with the `golden` service); do not edit fixtures by hand.
+  A parity test that fails is a finding about one of the two implementations: find which.
+- CPU limits belong to the workspace's `cpu_limits.bat`; log rotation is the `logging`
+  block in the compose files. Do not touch other projects.
+
+## Layout
+
+- `src/hl` venue rules, `src/data` archive reader, `src/calib` estimator (windows,
+  intensity, markout, volatility, gates), `src/model` the recursion and quote policy,
+  `src/sim` event tape and account (the paper exchange), `src/run` screen, grid, report,
+  `src/store` Parquet, observation cache, journal, partition mirror.
+- Equations, units and validity limits sit next to the code that uses them. Known
+  ceilings are marked `Ceiling:` with their upgrade path.
+- `runtime/` and `preserved/` are generated and gitignored.
+
+## Validation
+
+Use Docker; do not rely on a host toolchain.
+
+```bash
+docker compose -f compose.research.yml run --rm dev test --release
+```
+
+After a change to the tape, the account or the estimator, the golden tests and
+`tests/grid.rs` must pass unchanged; they need the hub archive of 2026-12-02/03 for MNT
+and PAXG. After a change to the grid driver, also run a short backtest in a scratch
+directory and read its report:
+
+```bash
+docker compose -f compose.research.yml run --rm dev run --release -- follow --dir runtime/grid_try --coins MNT --from 2026-12-02 --until 2026-12-04
+```
+
+For the services: `docker compose build`, `docker compose up -d`, then `docker compose ps`
+(health) and the report. Tests and a healthy container do not establish profitability.
+
+## Interpreting results
+
+- Days from the grid's creation day on are the forward test; earlier days were known when
+  its coins and cells were chosen.
+- A `candidate` verdict is a reason to freeze one rule and confirm it on later days with a
+  single decision (the pattern of the Python repo's `FROZEN.md`), not to trade.
+- Cells that abstain or lose are results. Do not tune cells until one looks profitable.
+
+## Code and delivery
+
+- Four-space indentation, snake_case, uppercase constants. Smallest correct diff; reuse
+  the shared loaders, clock rules and quote policy instead of a second implementation.
+- A focused runnable check for non-trivial logic. Commits are short and imperative, with
+  the validation evidence in the body. Stay on `main`.
+- Never commit credentials, market data, parameter snapshots, databases or logs.

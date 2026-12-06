@@ -159,7 +159,7 @@ impl Hub {
     /// time) a part is left out when the next one starts before `start_ms`: all its rows
     /// were received earlier. A follower then reads one new part a minute, not the hour.
     pub fn files(&self, coin: &str, stream: &str, start_ms: i64, end_ms: i64) -> Result<Vec<PathBuf>> {
-        let mut found = Vec::new();
+        let (mut found, mut known) = (Vec::new(), HashSet::new());
         for root in &self.roots {
             let base = root.join("events").join(coin_key(coin)).join(stream);
             if !base.is_dir() {
@@ -177,7 +177,9 @@ impl Hub {
                     if hour_ms + 3_600_000 < start_ms || hour_ms > end_ms {
                         continue;
                     }
-                    let files: Vec<PathBuf> = list(&hour_dir)?.into_iter().filter(|p| p.extension().is_some_and(|e| e == "parquet")).collect();
+                    // A file another root already gave (a preserved copy of the same hour) is read once.
+                    let files: Vec<PathBuf> = list(&hour_dir)?.into_iter().filter(|p| p.extension().is_some_and(|e| e == "parquet"))
+                        .filter(|p| known.insert((date, hour, p.file_name().map(std::ffi::OsStr::to_os_string)))).collect();
                     let started = |p: &PathBuf| name(p)?.split_once('-')?.0.parse::<i64>().ok();
                     let mut starts: Vec<i64> = files.iter().filter_map(started).collect();
                     starts.sort_unstable();

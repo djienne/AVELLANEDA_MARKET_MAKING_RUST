@@ -522,6 +522,10 @@ impl Account {
 }
 
 /// Replay a tape through one market and its accounts.
+/// Ceiling: every account solves its own recursion at each 15-s decision (about 50 us), so
+/// a busy coin-day of 66 accounts takes 20-30 s. Flat accounts of one cell under different
+/// scenarios solve the same problem; if backfills get too slow, share those decisions per
+/// instant, keyed by policy, variant, quantity and remaining time.
 pub fn run(market: &mut Market, accounts: &mut [Account], tape: &Tape) {
     for event in &tape.events {
         for account in accounts.iter_mut() {

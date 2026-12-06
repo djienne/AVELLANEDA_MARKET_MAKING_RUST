@@ -1,0 +1,66 @@
+# The two long-running services (paper only: no keys, no orders, no exchange connection;
+# their only input is the hub archive, mounted read-only).
+#
+#   avmm-grid    the dry-run grid: simulated accounts following the archive about 2 min behind
+#   avmm-screen  once a day: re-screen every perp, cache the new day's observations, and
+#                mirror the grid coins' archive hours before the hub's 90-day retention
+#
+# Health: `docker ps` shows each as healthy/unhealthy (`avmm health` reads status.json:
+# heartbeat, lag behind the hub, failed coins). The same block heads the report page,
+# runtime/grid/report/index.html. Results: runtime/grid/report/, runtime/screen/latest/.
+#
+# The grid's coins and start day are fixed when it is first created; to change them,
+# point --dir at a new directory. CPU limits are set by the workspace's cpu_limits.bat.
+name: avellaneda-rust
+x-app: &app
+  image: avellaneda_market_making_rust:local
+  build: .
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 30s
+  environment:
+    AVMM_HUB: /hub,/preserved
+    AVMM_OBS: /data/obs
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+services:
+  avmm-grid:
+    <<: *app
+    container_name: avmm_grid
+    command: ["follow", "--dir", "/data/grid", "--coins", "PUMP,PURR,MNT,AERO,HYPE,PAXG", "--from", "2026-10-03"]
+    volumes:
+      - ./runtime:/data
+      - ./preserved:/preserved:ro
+      - ../HYPERLIQUID_DATA/data/hub:/hub:ro
+    healthcheck:
+      test: ["CMD", "avmm", "health", "--dir", "/data/grid"]
+      interval: 1m
+      timeout: 20s
+      retries: 3
+      start_period: 3m
+    deploy:
+      resources:
+        limits:
+          memory: 1G  # measured 463 MB while backfilling six coins; following live needs less
+
+  avmm-screen:
+    <<: *app
+    container_name: avmm_screen
+    command: ["screen", "--every-hours", "24", "--days", "90", "--holdout", "14", "--jobs", "2", "--out", "/data/screen/latest",
+              "--preserve", "/preserved", "--preserve-coins", "PUMP,PURR,MNT,AERO,HYPE,PAXG"]
+    volumes:
+      - ./runtime:/data
+      - ./preserved:/preserved
+      - ../HYPERLIQUID_DATA/data/hub:/hub:ro
+    healthcheck:
+      test: ["CMD", "avmm", "health", "--dir", "/data/screen/latest"]
+      interval: 5m
+      timeout: 20s
+      retries: 3
+      start_period: 3m
+    deploy:
+      resources:
+        limits:
+          memory: 1G

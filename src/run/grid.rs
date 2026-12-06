@@ -435,6 +435,16 @@ pub struct Grid {
     pub spec: Spec,
     pub coins: Vec<CoinRun>,
     journal: Journal,
+    /// Held while this process advances the grid: a second writer would fork the ledger.
+    _lock: std::fs::File,
+}
+
+/// The grid as a reader sees it: its specification and last checkpoint. Takes no lock
+/// and changes nothing, so it is safe beside the running service.
+pub fn read(dir: &Path) -> Result<(Spec, Vec<CoinState>)> {
+    let text = |name: &str| std::fs::read_to_string(dir.join(name)).with_context(|| dir.join(name).display().to_string());
+    let checkpoint: Checkpoint = serde_json::from_str(&text("state.json")?).context("state.json")?;
+    Ok((serde_json::from_str(&text("spec.json")?).context("spec.json")?, checkpoint.coins))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -456,6 +466,8 @@ impl Grid {
     /// its own spec: changing cells mid-run would be a different experiment.
     pub fn open(dir: &Path, spec: Option<Spec>) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
+        let lock = std::fs::File::create(dir.join("lock"))?;
+        lock.try_lock().map_err(|_| anyhow::anyhow!("{}: another process is advancing this grid", dir.display()))?;
         let spec_path = dir.join("spec.json");
         let spec = if spec_path.is_file() {
             let existing: Spec = serde_json::from_str(&std::fs::read_to_string(&spec_path)?).context("spec.json")?;
@@ -476,7 +488,7 @@ impl Grid {
             (spec.coins.iter().map(|coin| CoinRun::new(&spec, coin, start)).collect(), BTreeMap::new())
         };
         let journal = Journal::open(&dir.join("journal"), &dir.join("tables"), offsets)?;
-        Ok(Self { dir: dir.into(), spec, coins, journal })
+        Ok(Self { dir: dir.into(), spec, coins, journal, _lock: lock })
     }
 
     /// Advance every coin towards its target (at most one day per call), append the
@@ -504,7 +516,7 @@ impl Grid {
         // Journal first, then the state that points into it: a crash between the two
         // leaves extra journal lines, which the next start truncates.
         let offsets = self.journal.sync()?;
-        let checkpoint = Checkpoint { coins: self.coins.iter().map(|run| run.state.clone()).collect(), journal: offsets };
+        let checkpoint = Checkpoint { coins: self.states(), journal: offsets };
         write_atomic(&self.dir.join("state.json"), &serde_json::to_string(&checkpoint)?)?;
         let oldest = self.coins.iter().map(|run| floor_to(run.state.cursor_ns, DAY)).min().unwrap_or(0);
         self.journal.close_days_before(oldest)?;
@@ -513,6 +525,10 @@ impl Grid {
 
     pub fn cursor(&self) -> i64 {
         self.coins.iter().map(|run| run.state.cursor_ns).min().unwrap_or(0)
+    }
+
+    pub fn states(&self) -> Vec<CoinState> {
+        self.coins.iter().map(|run| run.state.clone()).collect()
     }
 }
 
