@@ -17,7 +17,7 @@ fn check(path: &std::path::Path) {
     let store = ObsStore::new(std::env::var("AVMM_OBS").expect("AVMM_OBS: observation cache directory"));
     let (from, to, split) = (parse_day("2026-10-02").unwrap(), parse_day("2026-11-05").unwrap(), parse_day("2026-10-20").unwrap());
     let days: Vec<i64> = (0..(to - from) / DAY).map(|i| from + i * DAY).collect();
-    let got = screen(&store, &hub, coin, &days, split).unwrap();
+    let got = screen(&store, &hub, coin, &days, split, true).unwrap();
     assert_eq!((got.windows, &got.days), (want.windows, &want.days), "{coin}");
     close(got.touch_bp, want.touch_bp, 1e-12, "touch");
     close(got.tick_bp, want.tick_bp, 1e-12, "tick");

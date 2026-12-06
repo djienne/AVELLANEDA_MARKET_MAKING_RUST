@@ -139,7 +139,7 @@ impl Spec {
         // FNV-1a of the account's name: each account draws its own latencies, reproducibly.
         let seed = format!("{coin}/{}/{}", cell.name, scenario.name).bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
         Config { strategy: Strategy::Model(policy), variant: cell.markout_seconds.map_or(0, |h| horizons.iter().position(|x| *x == h).unwrap_or(0)),
-                 latency: scenario.latency, queue: scenario.queue, fee_extra: 0.0, all_taker: false, post_only: true,
+                 latency: scenario.latency, queue: scenario.queue, post_only: true,
                  post_only_exits: true, keep_unchanged: cell.keep_unchanged, trial_days: None, seed }
     }
 }
@@ -239,8 +239,6 @@ impl Window {
 pub struct CoinRun {
     pub state: CoinState,
     window: Window,
-    /// Seconds spent reading the archive, refitting, and replaying, since this process started.
-    pub spent: [f64; 3],
     /// The market definition known at the start of an hour, or why there is none.
     market: Option<(i64, Result<crate::data::hub::Market, String>)>,
 }
@@ -270,7 +268,7 @@ impl CoinRun {
 
     pub fn resume(state: CoinState) -> Self {
         let window = Window { loaded_ns: state.cursor_ns - DAY - HOUR, ..Window::default() };
-        Self { state, window, spent: [0.0; 3], market: None }
+        Self { state, window, market: None }
     }
 
     /// A new UTC day: fix the reference volatility and every rho cell's gamma. A rho cell
@@ -369,14 +367,12 @@ impl CoinRun {
     /// One span of at most 15 minutes. Reading the archive is the only step that can fail,
     /// and it comes first.
     fn span(&mut self, hub: &Hub, store: &ObsStore, spec: &Spec, end: i64, published_ns: i64, lines: &mut Lines) -> Result<()> {
-        let (cursor, clock) = (self.state.cursor_ns, std::time::Instant::now());
+        let cursor = self.state.cursor_ns;
         self.window.ensure(hub, &self.state.coin, end + LATE, published_ns, cursor - TAIL)?;
         if self.state.sigma_day_ns != floor_to(cursor, DAY) {
             self.new_day(hub, store, spec, floor_to(cursor, DAY), lines);
         }
-        let read = clock.elapsed().as_secs_f64();
         let (schedules, published) = self.refit(hub, spec, cursor, end, lines);
-        let refit = clock.elapsed().as_secs_f64() - read;
         let (state, window) = (&mut self.state, &self.window);
         let recent = window.trades.partition_point(|t| t.received_ns < cursor - TAIL);
         let span = Span { start_ns: cursor, end_ns: end, seed: state.market.physical.is_none(), terminal: end % DAY == 0,
@@ -412,6 +408,7 @@ impl CoinRun {
                 lines.push(("equity", json!({"coin": coin, "cell": cell, "scenario": scenario, "time_ns": end, "cash": account.cash,
                     "liquidation_pnl": account.liquidation_pnl, "quantity": account.quantity, "fees": account.fees, "funding": account.funding_paid,
                     "max_drawdown": account.max_drawdown, "placed": account.placed, "cancelled": account.cancelled, "rejected": account.rejected,
+                    "gaps": account.gap_events,
                     "stopped": account.trial.stopped}).to_string()));
             }
             if end % DAY == 0 {
@@ -423,7 +420,6 @@ impl CoinRun {
             }
         }
         self.window.trim(end);
-        self.spent = [self.spent[0] + read, self.spent[1] + refit, self.spent[2] + clock.elapsed().as_secs_f64() - read - refit];
         Ok(())
     }
 }

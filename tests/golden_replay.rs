@@ -256,8 +256,6 @@ fn execution_flags_move_fills_the_expected_way() {
     assert!(exits.rejected >= reference.rejected);
     let (kept, _) = run("keep unchanged quotes", Config { keep_unchanged: true, ..base });
     assert!(kept.cancelled < reference.cancelled && kept.placed < reference.placed, "kept quotes are not cancelled and replaced");
-    let (taker, _) = run("all taker fees", Config { all_taker: true, ..base });
-    assert!(taker.fills.iter().all(|f| !f.maker) && taker.fees > reference.fees);
 
     // The context's predicted rate just before the hour against what the venue then settled.
     let mut worst: f64 = 0.0;

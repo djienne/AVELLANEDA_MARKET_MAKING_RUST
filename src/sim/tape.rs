@@ -19,8 +19,9 @@ const UNCERTAIN: i64 = 15 * SECOND;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
-    /// Public print; `buy` is the aggressor side.
-    Trade { buy: bool, px: f64, sz: f64 },
+    /// Public print; `buy` is the aggressor side. `event_ns` is when it traded, which is
+    /// before the event's own time when the print was received late.
+    Trade { buy: bool, px: f64, sz: f64, event_ns: i64 },
     UncertainClock { until_ns: i64 },
     /// The venue's book at its exchange time (index into `Tape::books`). `gap`: the book
     /// before it was already more than 2 s old, so the capture has a hole here.
@@ -169,7 +170,7 @@ pub fn prepare(books: &[Book], trades: &[Trade], schedules: Vec<Schedule>, publi
     for print in prints.iter().filter(|t| t.clock_valid) {
         let at = effective(print.event_ns, print.received_ns);
         tape.late += usize::from(at != print.event_ns && within(at));
-        push(at, Kind::Trade { buy: print.buy, px: print.px, sz: print.sz });
+        push(at, Kind::Trade { buy: print.buy, px: print.px, sz: print.sz, event_ns: print.event_ns });
     }
     let mut order: Vec<usize> = (0..published_ns.len()).collect();
     order.sort_by_key(|i| published_ns[*i]);

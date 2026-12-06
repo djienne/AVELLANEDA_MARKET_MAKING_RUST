@@ -57,9 +57,6 @@ pub struct Config {
     pub variant: usize,
     pub latency: Latency,
     pub queue: Queue,
-    /// Added to every fee, as a fraction of notional.
-    pub fee_extra: f64,
-    pub all_taker: bool,
     /// Entries are post-only (ALO): a bid that would cross at acceptance is rejected.
     pub post_only: bool,
     /// Passive exits are post-only too. The reference lets them cross as takers.
@@ -76,7 +73,7 @@ impl Config {
     /// The reference replay: model policy, 1-s latency, pessimistic queue, post-only entries.
     pub fn reference() -> Self {
         Self { strategy: Strategy::Model(Policy::default()), variant: 0, latency: Latency::Fixed(1.0), queue: Queue::RiskAverse,
-               fee_extra: 0.0, all_taker: false, post_only: true, post_only_exits: false, keep_unchanged: false,
+               post_only: true, post_only_exits: false, keep_unchanged: false,
                trial_days: Some(7), seed: 0 }
     }
 }
@@ -134,8 +131,10 @@ struct Order {
     buy: bool,
     price: f64,
     remaining: f64,
-    /// Accepted by the venue.
+    /// Accepted by the venue, and when.
     active: bool,
+    #[serde(default)]
+    since_ns: i64,
     /// Displayed size ahead of us; `None` while our price is beyond the captured depth.
     ahead: Option<f64>,
     /// A capture gap overlapped it.
@@ -224,10 +223,6 @@ impl Account {
                placed: 0, cancelled: 0, rejected: 0 }
     }
 
-    pub fn has_order(&self) -> bool {
-        self.order.is_some()
-    }
-
     fn params<'a>(&self, m: &'a Market) -> Option<&'a Params> {
         m.calib[self.cfg.variant].0.as_deref()
     }
@@ -272,7 +267,7 @@ impl Account {
         if self.quantity <= 1e-12 {
             return Some(self.cash);
         }
-        let fee = self.params(m).map_or(0.00045, |p| p.market.taker_fee) + self.cfg.fee_extra;
+        let fee = self.params(m).map_or(0.00045, |p| p.market.taker_fee);
         Some(self.cash + liquidation(fresh(book, at)?, self.quantity, fee).ok()?.0)
     }
 
@@ -291,8 +286,8 @@ impl Account {
         if buy {
             self.cycle_notional += amount * price;
         }
-        let maker = !(taker || self.cfg.all_taker);
-        let cost = amount * price * (if maker { market.maker_fee } else { market.taker_fee } + self.cfg.fee_extra);
+        let maker = !taker;
+        let cost = amount * price * if maker { market.maker_fee } else { market.taker_fee };
         self.fees += cost;
         self.cash += if buy { -amount * price - cost } else { amount * price - cost };
         self.quantity += if buy { amount } else { -amount };
@@ -369,7 +364,7 @@ impl Account {
         }
         let (book, params) = (fresh(m.received.as_ref(), at)?, params?);
         if self.quantity != 0.0 && protective {
-            let price = liquidation(book, self.quantity, params.market.taker_fee + self.cfg.fee_extra).ok()?.1;
+            let price = liquidation(book, self.quantity, params.market.taker_fee).ok()?.1;
             return Some((false, price, self.quantity, false));
         }
         let remaining = self.first_fill.map_or(HORIZON as f64, |first| HORIZON as f64 - (at - first) as f64 / 1e9);
@@ -387,7 +382,7 @@ impl Account {
         if let Some((buy, price, remaining, passive)) = self.plan(at, m) {
             self.orders += 1;
             self.placed += 1;
-            self.order = Some(Order { id: self.orders, buy, price, remaining, active: false, ahead: None, uncertain: false,
+            self.order = Some(Order { id: self.orders, buy, price, remaining, active: false, since_ns: 0, ahead: None, uncertain: false,
                                       passive, level: 0.0, printed: 0.0 });
             let at = at + self.latency();
             self.pending.push((at, Dynamic::Activate(self.orders)));
@@ -398,7 +393,7 @@ impl Account {
     fn activate(&mut self, at: i64, id: u64, m: &Market) {
         let (post_only, post_only_exits) = (self.cfg.post_only, self.cfg.post_only_exits);
         let Some(order) = self.order.as_mut().filter(|o| o.id == id) else { return };
-        order.active = true;
+        (order.active, order.since_ns) = (true, at);
         let book = fresh(m.physical.as_ref(), at);
         let crosses = book.is_some_and(|b| if order.buy { b.asks.px[0] <= order.price } else { b.bids.px[0] >= order.price });
         if crosses && if order.buy { post_only } else { order.passive && post_only_exits } {
@@ -450,7 +445,13 @@ impl Account {
                     self.pending.push((at, Dynamic::Cancel));
                 }
             }
-            Kind::Trade { buy, px, sz } => self.print(at, buy, px, sz, m),
+            Kind::Trade { buy, px, sz, event_ns } => {
+                // A print we learn of late happened in the past: what it did to us then is unknown.
+                if event_ns < at {
+                    self.capture_gap("Late print during order/inventory exposure");
+                }
+                self.print(at, buy, px, sz, event_ns, m);
+            }
             Kind::Funding { rate, mark } if self.quantity != 0.0 => {
                 match mark.filter(|p| p.is_finite()).or_else(|| m.physical.as_ref().map(Book::mid)) {
                     Some(price) => {
@@ -469,9 +470,9 @@ impl Account {
                     return;
                 }
                 if let (true, Some(book), Some(p)) = (self.quantity != 0.0, m.physical.as_ref(), self.params(m)) {
-                    let (taker, extra) = (p.market.taker_fee, self.cfg.fee_extra);
-                    if let Ok((proceeds, _)) = liquidation(book, self.quantity, taker + extra) {
-                        self.fill(at, false, self.quantity, proceeds / self.quantity / (1.0 - taker - extra), true, false, m);
+                    let taker = p.market.taker_fee;
+                    if let Ok((proceeds, _)) = liquidation(book, self.quantity, taker) {
+                        self.fill(at, false, self.quantity, proceeds / self.quantity / (1.0 - taker), true, false, m);
                     }
                 }
                 self.observe(self.cash);
@@ -485,9 +486,10 @@ impl Account {
         matches!((plan, &self.order), (Some((buy, price, ..)), Some(order)) if order.buy == buy && (order.price - price).abs() < 1e-12)
     }
 
-    /// A public print against our resting order.
-    fn print(&mut self, at: i64, buy: bool, px: f64, sz: f64, m: &Market) {
-        if !self.order.as_ref().is_some_and(|o| o.active) {
+    /// A public print against our resting order. It cannot fill an order the venue
+    /// accepted after it traded (possible only for a print received late).
+    fn print(&mut self, at: i64, buy: bool, px: f64, sz: f64, event_ns: i64, m: &Market) {
+        if !self.order.as_ref().is_some_and(|o| o.active && o.since_ns <= event_ns) {
             return;
         }
         let Some(mut order) = self.order.take() else { return };
@@ -565,7 +567,7 @@ mod tests {
         let book = Book { exchange_ms: Some(0), received_ns: 0, bids: side(99.0, 5.0), asks: side(101.0, 1.0) };
         let ahead = |queue: Queue, start: Option<f64>| {
             let mut account = Account::new(Config { queue, ..Config::reference() });
-            account.order = Some(Order { id: 1, buy: true, price: 99.0, remaining: 1.0, active: true, ahead: start, uncertain: false,
+            account.order = Some(Order { id: 1, buy: true, price: 99.0, remaining: 1.0, active: true, since_ns: 0, ahead: start, uncertain: false,
                                          passive: true, level: 10.0, printed: 0.0 });
             account.update_queue(&book);
             account.order.unwrap().ahead.unwrap()
@@ -575,5 +577,35 @@ mod tests {
         assert_eq!(ahead(Queue::FrontOfQueue, Some(0.0)), 0.0);
         // Joining: behind the displayed size, except in the optimistic bound.
         assert_eq!((ahead(Queue::RiskAverse, None), ahead(Queue::PowerProb(2.0), None), ahead(Queue::FrontOfQueue, None)), (5.0, 5.0, 0.0));
+    }
+
+    /// A print received late happened in the past. It cannot touch an order the venue
+    /// accepted after it traded; an order that was already resting is hit, and marked
+    /// uncertain because we learnt of the trade late.
+    #[test]
+    fn a_late_print_cannot_fill_an_order_placed_after_it_traded() {
+        let (market, tape, second) = (Market::new("X/USDC:USDC", 1), Tape::default(), SECOND);
+        let resting = |since_ns: i64| {
+            let mut account = Account::new(Config::reference());
+            account.order = Some(Order { id: 1, buy: true, price: 99.0, remaining: 1.0, active: true, since_ns, ahead: Some(5.0), uncertain: false,
+                                         passive: true, level: 5.0, printed: 0.0 });
+            account
+        };
+        // A sell of 2 at our bid, traded at 5 s, received at 20 s.
+        let late = Event { at_ns: 20 * second, kind: Kind::Trade { buy: false, px: 99.0, sz: 2.0, event_ns: 5 * second } };
+        let mut placed_after = resting(10 * second);
+        placed_after.handle(&late, &market, &tape);
+        let order = placed_after.order.clone().unwrap();
+        assert_eq!((order.ahead, order.printed), (Some(5.0), 0.0), "the trade happened before the order existed");
+        assert!(order.uncertain && placed_after.errors.contains("Late print during order/inventory exposure"));
+
+        let mut resting_before = resting(second);
+        resting_before.handle(&late, &market, &tape);
+        assert_eq!(resting_before.order.clone().unwrap().ahead, Some(3.0), "an order resting when it traded is hit");
+
+        let on_time = Event { at_ns: 20 * second, kind: Kind::Trade { buy: false, px: 99.0, sz: 2.0, event_ns: 20 * second } };
+        let mut account = resting(10 * second);
+        account.handle(&on_time, &market, &tape);
+        assert_eq!((account.order.clone().unwrap().ahead, account.errors.len()), (Some(3.0), 0));
     }
 }

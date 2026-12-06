@@ -64,8 +64,8 @@ fn follower_equals_backtest_and_days_are_independent() {
     let (state_a, ledger_a): (String, Vec<_>) = (state(&a), tables.iter().map(|t| ledger(&dir_a, t, "2026-12-03")).collect());
     let day_one = &a.coins[0].state.slots;
     let fills_one: u32 = day_one.iter().map(|s| s.history[0].fills).sum();
-    println!("backtest to 00:30 of day 2: {:.1?} (read, refit, replay: {:.1?} s); day 1: {fills_one} fills over {} accounts; {} late of {} events",
-             started.elapsed(), a.coins[0].spent, day_one.len(), a.coins[0].state.late, a.coins[0].state.events);
+    println!("backtest to 00:30 of day 2: {:.1?}; day 1: {fills_one} fills over {} accounts; {} late of {} events",
+             started.elapsed(), day_one.len(), a.coins[0].state.late, a.coins[0].state.events);
     assert!(fills_one >= 100, "equality of nearly empty ledgers proves little");
     assert!(dir_a.join("tables/fills/date=2026-12-02.parquet").is_file(), "the closed day became a table");
     assert!(!dir_a.join("journal/fills/2026-12-02.jsonl").exists());

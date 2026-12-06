@@ -106,7 +106,10 @@ fn clustered(values: &[f64], days: &[usize]) -> (f64, f64, usize) {
 
 /// Screen one market over `days` (UTC midnights); days before `split_ns` are selection days.
 /// Days are reduced to their windows one at a time, so memory is one day per thread.
-pub fn screen(store: &ObsStore, hub: &Hub, coin: &str, days: &[i64], split_ns: i64) -> Result<MarketScreen> {
+/// The quote distances (the touch, and the tick that separates them) come from the
+/// selection days' median spread and price, so the holdout defines nothing.
+/// `reference_grid` takes them from all days instead, as the saved Python screen did.
+pub fn screen(store: &ObsStore, hub: &Hub, coin: &str, days: &[i64], split_ns: i64, reference_grid: bool) -> Result<MarketScreen> {
     // Precision as of the last usable day (a cached day is read twice; that is cheap).
     let Some(market) = days.iter().rev().find_map(|&day| store.day(hub, coin, day).ok()).map(|obs| obs.market) else { bail!("No usable day") };
     let unit = 10f64.powf(-f64::from(market.sz_decimals));
@@ -142,16 +145,18 @@ pub fn screen(store: &ObsStore, hub: &Hub, coin: &str, days: &[i64], split_ns: i
         sample.mid.extend(&w.mid);
         sample.depth[0].extend(&w.bid_depth);
         sample.depth[1].extend(&w.ask_depth);
-        halves.push(half);
+        if reference_grid || day_ns < split_ns {
+            halves.push(half);
+        }
     }
     let touch = median(halves);
-    ensure!(touch.is_finite(), "No two-sided book");
+    ensure!(touch.is_finite(), "No usable selection day");
     ensure!(!sample.mid.is_empty(), "No usable window");
 
-    let middle = median(sample.mid.clone());
+    let selection = |row: usize| observed[sample.day[row]] < split_ns;
+    let middle = median((0..sample.mid.len()).filter(|&row| reference_grid || selection(row)).map(|row| sample.mid[row]).collect());
     let fee = 1e4 * market.maker_fee;
     let tick_bp = 1e4 * tick_size(middle, market.sz_decimals)? / middle;
-    let selection = |row: usize| observed[sample.day[row]] < split_ns;
     let day_count = |wanted: bool| {
         let mut days: Vec<usize> = (0..sample.mid.len()).filter(|&row| selection(row) == wanted).map(|row| sample.day[row]).collect();
         days.dedup();

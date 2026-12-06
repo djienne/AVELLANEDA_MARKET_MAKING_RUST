@@ -102,11 +102,6 @@ pub fn liquidation(book: &Book, quantity: f64, fee: f64) -> Result<(f64, f64)> {
     bail!("Insufficient visible liquidation depth")
 }
 
-/// First time entries are allowed again after a round trip closed at `at_seconds`.
-pub fn next_unlock(at_seconds: f64, lock_seconds: i64) -> f64 {
-    ((at_seconds / lock_seconds as f64).floor() + 1.0) * lock_seconds as f64
-}
-
 /// Candidate quote prices, ascending: on the tick grid, from the touch (or the nearest
 /// supported distance) out to the widest supported distance.
 fn candidates(mid: f64, touch: f64, model: &Intensity, sz_decimals: u32, buy: bool) -> Result<Vec<f64>> {

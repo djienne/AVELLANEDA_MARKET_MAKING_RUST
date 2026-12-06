@@ -114,7 +114,7 @@ fn run_screen(hub: &Hub, store: &ObsStore, coins: &[String], (from, split, to): 
     let days: Vec<i64> = (0..(to - from) / DAY).map(|i| from + i * DAY).collect();
     let coins = if coins.is_empty() { hub.perps()? } else { coins.to_vec() };
     let results: Vec<(String, Result<MarketScreen>)> = coins.par_iter().map(|coin| {
-        let result = screen(store, hub, coin, &days, split);
+        let result = screen(store, hub, coin, &days, split, false);
         eprintln!("{coin}: {}", result.as_ref().map_or_else(|e| format!("error: {e:#}"), |r| format!("{} windows, {} days skipped", r.windows, r.skipped.len())));
         (coin.clone(), result)
     }).collect();

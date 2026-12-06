@@ -19,7 +19,7 @@ rayon = "=1.10.0"
 serde = { version = "=1.0.229", features = ["derive", "rc"] }
 # float_roundtrip: default serde_json float parsing can be 1 ulp off, which broke bit-exact
 # parity with Python fixtures (0.9999999999999999 parsed as 1.0).
-serde_json = { version = "=1.0.151", features = ["float_roundtrip", "raw_value"] }
+serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
 
 [profile.release]
 codegen-units = 1

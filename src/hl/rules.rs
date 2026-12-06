@@ -28,12 +28,6 @@ pub fn round_decimals(x: f64, decimals: u32) -> f64 {
     format!("{:.*}", decimals as usize, x).parse().unwrap_or(x)
 }
 
-/// Largest whole number of size units not above `value`: `floor(value / unit + 1e-9) * unit`.
-pub fn floor_size(value: f64, sz_decimals: u32) -> f64 {
-    let unit = 10f64.powf(-f64::from(sz_decimals));
-    round_decimals((value / unit + 1e-9).floor() * unit, sz_decimals)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
