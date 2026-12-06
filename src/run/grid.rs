@@ -300,7 +300,8 @@ impl CoinRun {
                 // rho = gamma q P V(T) / (2 f), with q P = the stake (the lot rounds it down
                 // a little) and V(T) = sigma^2 T / day.
                 let gamma = state.sigma_ref.zip(state.maker_fee)
-                    .map(|(sigma, fee)| gamma_for(rho, spec.stake, 1.0, sigma * sigma * cell.planning_seconds as f64 / 86_400.0, fee));
+                    .map(|(sigma, fee)| gamma_for(rho, spec.stake, 1.0, sigma * sigma * cell.planning_seconds as f64 / 86_400.0, fee))
+                    .filter(|gamma| gamma.is_finite() && *gamma > 0.0); // a market that did not move, or no fee
                 // A paused account keeps its last gamma, unused: the checkpoint is JSON, which has no NaN.
                 (policy.gamma_usdc, account.paused) = (gamma.unwrap_or(policy.gamma_usdc), gamma.is_none());
             }
@@ -426,7 +427,8 @@ impl CoinRun {
                     "liquidation_pnl": account.liquidation_pnl, "quantity": account.quantity, "fees": account.fees, "funding": account.funding_paid,
                     "max_drawdown": account.max_drawdown, "placed": account.placed, "cancelled": account.cancelled, "rejected": account.rejected,
                     "gaps": account.gap_events, "swept": account.swept,
-                    "stopped": account.trial.stopped}).to_string()));
+                    // Text also when empty: a column of nulls would be typed as numbers that day.
+                    "stopped": account.trial.stopped.as_deref().unwrap_or("")}).to_string()));
             }
             if end % DAY == 0 {
                 // A day an account could not trade (stopped earlier, or paused) is not an observation of its rule.
@@ -497,6 +499,10 @@ impl Grid {
             existing
         } else {
             let spec = spec.context("a new grid needs --coins and --from")?;
+            // Accounts are named coin/cell/scenario; a name used twice would write two ledgers under one.
+            for names in [spec.coins.clone(), spec.cells.iter().map(|c| c.name.clone()).collect(), spec.scenarios.iter().map(|s| s.name.clone()).collect()] {
+                anyhow::ensure!(names.iter().collect::<std::collections::HashSet<_>>().len() == names.len(), "the specification repeats a name: {names:?}");
+            }
             write_atomic(&spec_path, &serde_json::to_string_pretty(&spec)?)?;
             spec
         };

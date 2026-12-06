@@ -211,20 +211,28 @@ impl Hub {
     /// (The newest part's own start is not enough: its sibling streams may still be on
     /// their way, and a busy writer puts rows received just before a rotation in the new log.)
     /// `None`: fewer than two uncompacted parts in the two newest hours, so nothing is being written.
+    /// An archive without the stream at all is an error: more likely unmounted than empty.
     pub fn watermark(&self, coin: &str, stream: &str) -> Result<Option<i64>> {
-        let mut starts = Vec::new();
+        let (mut starts, mut present) = (Vec::new(), false);
         for root in &self.roots {
             let base = root.join("events").join(coin_key(coin)).join(stream);
+            if !base.is_dir() {
+                continue;
+            }
+            present = true;
             // Newest first, across the date boundary.
             let mut hours = Vec::new();
-            for date in list(&base).unwrap_or_default().into_iter().rev().take(2) {
+            for date in list(&base)?.into_iter().rev().take(2) {
                 hours.extend(list(&date)?.into_iter().rev());
             }
             for hour in hours.iter().take(2) {
                 starts.extend(list(hour)?.into_iter().filter_map(|p| name(&p)?.split_once('-')?.0.parse::<i64>().ok()));
             }
         }
+        ensure!(present, "{coin}/{stream} is not in the archive (is it mounted?)");
+        // A part two roots both hold (a preserved copy) is one part.
         starts.sort_unstable();
+        starts.dedup();
         Ok(starts.len().checked_sub(2).map(|second_newest| starts[second_newest]))
     }
 
@@ -240,7 +248,10 @@ impl Hub {
                 // The hub compacted this hour after it was listed: its rows are in compact-*.
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     let parent = path.parent().context("partition directory")?;
-                    for compact in list(parent)?.into_iter().filter(|p| name(p).is_some_and(|n| n.starts_with("compact-") && n.ends_with(".parquet"))) {
+                    let compacts: Vec<PathBuf> = list(parent)?.into_iter().filter(|p| name(p).is_some_and(|n| n.starts_with("compact-") && n.ends_with(".parquet"))).collect();
+                    // Gone, and nothing in its place: the rows are missing, not absent.
+                    ensure!(!compacts.is_empty(), "{} vanished and no compacted file replaces it", path.display());
+                    for compact in compacts {
                         read(std::fs::read(&compact)?.into(), &mut seen, &mut visit).with_context(|| compact.display().to_string())?;
                     }
                 }

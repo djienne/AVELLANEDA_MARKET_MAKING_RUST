@@ -28,10 +28,16 @@ pub struct Journal {
     /// Buffered: a line is on disk only after `sync`, which is all the checkpoint needs,
     /// and a write per line costs a round trip each on a mounted folder (40 s a market day).
     open: BTreeMap<String, BufWriter<File>>,
-    /// Checkpointed files that were gone at the start, their day's table in place: the day
-    /// was closed by work the checkpoint never saw (a crash lost the newer checkpoint but
-    /// kept the unlink).
-    lost: Vec<String>,
+}
+
+/// Entries of a directory; a directory that does not exist yet has none. Any other
+/// failure is an error: a file overlooked here would later be appended to as if new.
+fn entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => Ok(entries.collect::<std::io::Result<_>>().with_context(|| dir.display().to_string())?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error).with_context(|| dir.display().to_string()),
+    }
 }
 
 fn date(day_ns: i64) -> String {
@@ -66,11 +72,13 @@ pub fn columns(text: &str) -> Result<Option<RecordBatch>> {
 
 impl Journal {
     /// Open the journal as the checkpoint left it: files are cut back to `lengths`, and
-    /// files the checkpoint does not know are removed.
+    /// files the checkpoint does not know are removed. A checkpointed file that is gone
+    /// must have its day's table: the day was then closed by work the checkpoint never saw
+    /// (a crash lost the newer checkpoint but kept the unlink), and that table is the day.
     pub fn open(dir: &Path, tables: &Path, lengths: BTreeMap<String, u64>) -> Result<Self> {
         let mut kept = BTreeMap::new();
-        for table in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|entry| entry.path().is_dir()) {
-            for file in std::fs::read_dir(table.path())?.flatten() {
+        for table in entries(dir)?.into_iter().filter(|entry| entry.path().is_dir()) {
+            for file in entries(&table.path())? {
                 let key = format!("{}/{}", table.file_name().to_string_lossy(), file.file_name().to_string_lossy());
                 match lengths.get(&key) {
                     Some(&length) => {
@@ -84,13 +92,12 @@ impl Journal {
                 }
             }
         }
-        let lost: Vec<String> = lengths.keys().filter(|key| !kept.contains_key(*key)).cloned().collect();
-        for key in &lost {
+        for key in lengths.keys().filter(|key| !kept.contains_key(*key)) {
             let (table, file) = key.split_once('/').context("journal key")?;
             ensure!(tables.join(table).join(format!("date={}.parquet", file.trim_end_matches(".jsonl"))).is_file(),
                     "{key} is gone and its day has no table: the journal was lost");
         }
-        Ok(Self { dir: dir.into(), tables: tables.into(), lengths: kept, open: BTreeMap::new(), lost })
+        Ok(Self { dir: dir.into(), tables: tables.into(), lengths: kept, open: BTreeMap::new() })
     }
 
     pub fn append(&mut self, table: &str, day_ns: i64, line: &str) -> Result<()> {
@@ -118,8 +125,9 @@ impl Journal {
         Ok(self.lengths.clone())
     }
 
-    /// Turn the days before `day_ns` into tables and drop their journal files. Safe to
-    /// repeat after a crash: the table is rewritten whole before the journal file goes.
+    /// Turn the days before `day_ns` into tables and drop their journal files. A table is
+    /// written whole, once, before its journal file goes, and never replaced: after a crash
+    /// the same work may write some of the day's lines again, and they are already in it.
     pub fn close_days_before(&mut self, day_ns: i64) -> Result<()> {
         let today = date(day_ns);
         for key in self.lengths.keys().filter(|key| key.split_once('/').is_some_and(|(_, file)| file < today.as_str())).cloned().collect::<Vec<_>>() {
@@ -128,9 +136,7 @@ impl Journal {
             }
             let (path, (table, file)) = (self.dir.join(&key), key.split_once('/').context("journal key")?);
             let target = self.tables.join(table).join(format!("date={}.parquet", file.trim_end_matches(".jsonl")));
-            // A lost file's day already has its whole table; what was appended since is only its tail, redone.
-            let superseded = self.lost.contains(&key);
-            if let Some(batch) = columns(&std::fs::read_to_string(&path)?)?.filter(|_| !superseded) {
+            if let Some(batch) = columns(&std::fs::read_to_string(&path)?)?.filter(|_| !target.is_file()) {
                 let delta: Vec<&str> = batch.schema_ref().fields().iter().map(|f| f.name().as_str()).filter(|name| name.ends_with("_ns")).collect();
                 std::fs::create_dir_all(target.parent().context("table directory")?)?;
                 parquet::write(&target, &batch, &delta, &[])?;
@@ -174,8 +180,12 @@ mod tests {
         // names a file that is gone. Redoing the tail must not replace the whole table.
         let mut redo = Journal::open(&dir, &tables, BTreeMap::from([("fills/1970-01-01.jsonl".to_string(), 52)])).unwrap();
         redo.append("fills", 0, r#"{"coin":"MNT","time_ns":8}"#).unwrap();
-        redo.sync().unwrap();
+        let tail = redo.sync().unwrap();
+        // ... also when a second crash comes after the tail was checkpointed, before the day was closed again.
+        drop(redo);
+        let mut redo = Journal::open(&dir, &tables, tail).unwrap();
         redo.close_days_before(DAY).unwrap();
+        assert!(!dir.join("fills/1970-01-01.jsonl").exists());
         assert!(Journal::open(&dir, &tables, BTreeMap::from([("fills/1970-01-03.jsonl".to_string(), 9)])).is_err(), "gone, and no table");
         let (batches, _) = parquet::read(&tables.join("fills/date=1970-01-01.parquet")).unwrap();
         let batch = &batches[0];
