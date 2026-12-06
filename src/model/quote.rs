@@ -104,7 +104,7 @@ pub fn liquidation(book: &Book, quantity: f64, fee: f64) -> Result<(f64, f64)> {
 
 /// Candidate quote prices, ascending: on the tick grid, from the touch (or the nearest
 /// supported distance) out to the widest supported distance.
-fn candidates(mid: f64, touch: f64, model: &Intensity, sz_decimals: u32, buy: bool) -> Result<Vec<f64>> {
+pub(crate) fn candidates(mid: f64, touch: f64, model: &Intensity, sz_decimals: u32, buy: bool) -> Result<Vec<f64>> {
     let tick = tick_size(mid, sz_decimals)?;
     let lower = model.min_delta.max((mid - touch).abs());
     let upper = model.max_delta.min(MAX_DISTANCE * mid);
@@ -127,7 +127,7 @@ fn candidates(mid: f64, touch: f64, model: &Intensity, sz_decimals: u32, buy: bo
 
 /// Per candidate: probability of a fill within one step, and the expected share of the
 /// step the quote stays unfilled given the exponential arrival.
-fn arrival(prices: &[f64], mid: f64, model: &Intensity) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn arrival(prices: &[f64], mid: f64, model: &Intensity) -> (Vec<f64>, Vec<f64>) {
     prices.iter().map(|price| {
         let rate = model.a * (-model.k * (price - mid).abs()).exp();
         let probability = -(-rate * STEP as f64).exp_m1();
@@ -232,22 +232,18 @@ fn solve(p: &Problem) -> (usize, f64) {
     (chosen, value)
 }
 
-/// The decision at `now_ns` for an account holding `quantity` (0 = flat) with
-/// `remaining_seconds` of its holding limit left. An unusable book or forecast is an error.
-pub fn quote_decision(p: &Params, policy: &Policy, book: &Book, now_ns: i64, quantity: f64, remaining_seconds: f64) -> Result<Decision> {
-    let mid = validate_book(book, now_ns)?;
+/// Size of one position: the stake at the best bid, rounded down to the lot. `None` when
+/// it is below the venue's minimum.
+pub(crate) fn target_size(p: &Params, policy: &Policy, book: &Book, mid: f64) -> Option<f64> {
     let (decimals, market) = (p.market.sz_decimals, &p.market);
     let unit = 10f64.powf(-f64::from(decimals));
     let target = ((policy.stake / book.bids.px[0] / unit + 1e-9).floor() * unit).min(p.quantity);
-    if target < market.min_amount || target * mid < market.min_notional {
-        return Ok(Decision { action: Action::Wait, price: None, quantity: 0.0, value: 0.0, reason: "minimum_size".into() });
-    }
-    let target = round_decimals(target, decimals);
-    let bid = candidates(mid, book.bids.px[0], &p.intensity.bid, decimals, true)?;
-    let ask = candidates(mid, book.asks.px[0], &p.intensity.ask, decimals, false)?;
-    let ((pb, ob), (pa, oa)) = (arrival(&bid, mid, &p.intensity.bid), arrival(&ask, mid, &p.intensity.ask));
+    (target >= market.min_amount && target * mid >= market.min_notional).then(|| round_decimals(target, decimals))
+}
 
-    // Variance of each step from the cumulative forecast, read at the forecast's current age.
+/// Variance of the price change over each planning step (USDC^2 per base unit^2), from
+/// the cumulative forecast read at its current age.
+pub(crate) fn step_variance(p: &Params, policy: &Policy, now_ns: i64, mid: f64) -> Result<Vec<f64>> {
     let mut curve = p.volatility.cumulative_log_variance.clone();
     let last = *curve.last().context("Empty variance forecast")?;
     let increment = last - curve[curve.len().saturating_sub(2)];
@@ -258,7 +254,21 @@ pub fn quote_decision(p: &Params, policy: &Policy, book: &Book, now_ns: i64, qua
     ensure!(steps >= 1, "Planning horizon is shorter than one step");
     ensure!((steps as i64 * STEP) as f64 + age <= x[x.len() - 1] + 1e-6, "Planning horizon exceeds published variance forecast");
     let cumulative: Vec<f64> = (0..=steps).map(|i| interp((i as i64 * STEP) as f64 + age, &x, &curve)).collect();
-    let variance: Vec<f64> = cumulative.windows(2).map(|w| (w[1] - w[0]) * (mid * mid)).collect();
+    Ok(cumulative.windows(2).map(|w| (w[1] - w[0]) * (mid * mid)).collect())
+}
+
+/// The decision at `now_ns` for an account holding `quantity` (0 = flat) with
+/// `remaining_seconds` of its holding limit left. An unusable book or forecast is an error.
+pub fn quote_decision(p: &Params, policy: &Policy, book: &Book, now_ns: i64, quantity: f64, remaining_seconds: f64) -> Result<Decision> {
+    let mid = validate_book(book, now_ns)?;
+    let (decimals, market) = (p.market.sz_decimals, &p.market);
+    let Some(target) = target_size(p, policy, book, mid) else {
+        return Ok(Decision { action: Action::Wait, price: None, quantity: 0.0, value: 0.0, reason: "minimum_size".into() });
+    };
+    let bid = candidates(mid, book.bids.px[0], &p.intensity.bid, decimals, true)?;
+    let ask = candidates(mid, book.asks.px[0], &p.intensity.ask, decimals, false)?;
+    let ((pb, ob), (pa, oa)) = (arrival(&bid, mid, &p.intensity.bid), arrival(&ask, mid, &p.intensity.ask));
+    let variance = step_variance(p, policy, now_ns, mid)?;
 
     let mut quantities = vec![target];
     if quantity > 0.0 {
