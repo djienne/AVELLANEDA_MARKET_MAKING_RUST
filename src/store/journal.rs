@@ -9,7 +9,7 @@
 //! them again. So the ledger never has a fill twice, and never misses one.
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -25,7 +25,9 @@ pub struct Journal {
     tables: PathBuf,
     /// Length of every journal file on disk, by `<table>/<day>.jsonl`.
     lengths: BTreeMap<String, u64>,
-    open: BTreeMap<String, File>,
+    /// Buffered: a line is on disk only after `sync`, which is all the checkpoint needs,
+    /// and a write per line costs a round trip each on a mounted folder (40 s a market day).
+    open: BTreeMap<String, BufWriter<File>>,
     /// Checkpointed files that were gone at the start, their day's table in place: the day
     /// was closed by work the checkpoint never saw (a crash lost the newer checkpoint but
     /// kept the unlink).
@@ -96,7 +98,8 @@ impl Journal {
         if !self.open.contains_key(&key) {
             let path = self.dir.join(&key);
             std::fs::create_dir_all(path.parent().context("journal directory")?)?;
-            self.open.insert(key.clone(), OpenOptions::new().create(true).append(true).open(&path).with_context(|| path.display().to_string())?);
+            let file = OpenOptions::new().create(true).append(true).open(&path).with_context(|| path.display().to_string())?;
+            self.open.insert(key.clone(), BufWriter::with_capacity(1 << 20, file));
             crate::run::grid::sync_directory(&path);
         }
         let file = self.open.get_mut(&key).context("journal file")?;
@@ -108,8 +111,9 @@ impl Journal {
 
     /// Make every appended line durable; returns the lengths to store in the checkpoint.
     pub fn sync(&mut self) -> Result<BTreeMap<String, u64>> {
-        for file in self.open.values() {
-            file.sync_data()?;
+        for file in self.open.values_mut() {
+            file.flush()?;
+            file.get_ref().sync_data()?;
         }
         Ok(self.lengths.clone())
     }
@@ -119,7 +123,9 @@ impl Journal {
     pub fn close_days_before(&mut self, day_ns: i64) -> Result<()> {
         let today = date(day_ns);
         for key in self.lengths.keys().filter(|key| key.split_once('/').is_some_and(|(_, file)| file < today.as_str())).cloned().collect::<Vec<_>>() {
-            self.open.remove(&key);
+            if let Some(mut open) = self.open.remove(&key) {
+                open.flush()?;
+            }
             let (path, (table, file)) = (self.dir.join(&key), key.split_once('/').context("journal key")?);
             let target = self.tables.join(table).join(format!("date={}.parquet", file.trim_end_matches(".jsonl")));
             // A lost file's day already has its whole table; what was appended since is only its tail, redone.
