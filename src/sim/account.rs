@@ -8,6 +8,7 @@
 //! self-trade prevention.
 use std::collections::BTreeSet;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::tape::{Event, Kind, Market, Tape};
@@ -559,17 +560,26 @@ impl Account {
     }
 }
 
-/// Replay a tape through one market and its accounts.
-/// Ceiling: every account solves its own recursion at each 15-s decision (about 50 us), so
-/// a busy coin-day of 66 accounts takes 20-30 s. Flat accounts of one cell under different
-/// scenarios solve the same problem; if backfills get too slow, share those decisions per
-/// instant, keyed by policy, variant, quantity and remaining time.
+/// Replay a tape through one market and its accounts. Accounts never interact, so each
+/// group of them replays the tape on its own thread against its own copy of the market.
+/// Ceiling: every account solves its own recursion at each 15-s decision (about 50 us) and
+/// sees every event; a busy coin-day of 66 accounts costs about 100 CPU-seconds. Flat
+/// accounts of one cell under different scenarios solve the same problem; if that gets
+/// too slow, share those decisions per instant, keyed by policy, variant, quantity and
+/// remaining time.
 pub fn run(market: &mut Market, accounts: &mut [Account], tape: &Tape) {
-    for event in &tape.events {
-        for account in accounts.iter_mut() {
-            account.drain(event.at_ns, market);
-            account.handle(event, market, tape);
+    let (start, size) = (&*market, accounts.len().div_ceil(rayon::current_num_threads()).max(1));
+    accounts.par_chunks_mut(size).for_each(|group| {
+        let mut market = start.clone();
+        for event in &tape.events {
+            for account in group.iter_mut() {
+                account.drain(event.at_ns, &market);
+                account.handle(event, &market, tape);
+            }
+            market.apply(event, tape);
         }
+    });
+    for event in &tape.events {
         market.apply(event, tape);
     }
 }
