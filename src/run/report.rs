@@ -5,9 +5,10 @@
 //! A cell is judged under the pessimistic queue at this PC's latency; the other scenarios
 //! show how much of the result is the execution assumption.
 //!
-//! Only the forward test can make a candidate: complete days since the grid was created,
-//! with a lower bound that allows for every coin x cell being tried at once (Bonferroni).
-//! Earlier days were known when the coins and cells were chosen; their bound is description.
+//! Only the forward test can make a candidate, and only under the judging scenario:
+//! complete days after the day the grid was created, with a lower bound that allows for
+//! every coin x cell being tried at once (Bonferroni). Earlier days, and the creation day
+//! itself, were known when the coins and cells were chosen; their bound is description.
 //! The page is read daily, which the bound does not allow for: a candidate is a reason to
 //! freeze the rule and confirm it on later days with one decision.
 use serde::{Deserialize, Serialize};
@@ -42,7 +43,7 @@ pub struct Line {
     pub lower_daily: Option<f64>,
     pub upper_daily: Option<f64>,
     pub net_without_best_two: f64,
-    /// Complete days since the grid was created (the forward test), their mean P&L and
+    /// Complete days after the grid's creation day (the forward test), their mean P&L and
     /// its one-sided lower bound at 5 % over all coin x cell lines.
     pub forward_days: usize,
     pub forward_mean_daily: f64,
@@ -80,6 +81,11 @@ fn best_two(days: &[&Day]) -> f64 {
     gains.iter().take(2).sum()
 }
 
+/// The scenario cells are judged under: `JUDGE`, or the first one of a grid without it.
+fn judge(spec: &Spec) -> &str {
+    if spec.scenarios.iter().any(|s| s.name == JUDGE) { JUDGE } else { &spec.scenarios[0].name }
+}
+
 pub fn lines(spec: &Spec, coins: &[CoinState]) -> Vec<Line> {
     let mut out = Vec::new();
     let created = crate::time::parse_day(&spec.created).unwrap_or(i64::MAX);
@@ -92,18 +98,20 @@ pub fn lines(spec: &Spec, coins: &[CoinState]) -> Vec<Line> {
             let (mean, half) = daily(&slot.history.iter().map(|d| d.pnl).collect::<Vec<_>>(), 0.05);
             let net: f64 = all.iter().map(|d| d.pnl).sum();
             let trips_per_day = if days > 0 { slot.history.iter().map(|d| d.trips).sum::<u32>() as f64 / days as f64 } else { 0.0 };
-            // The forward test: complete days only, every input from those days.
-            let forward: Vec<&Day> = slot.history.iter().filter(|d| d.day_ns >= created).collect();
+            // The forward test: complete days that began after the grid existed, every input from those days.
+            let forward: Vec<&Day> = slot.history.iter().filter(|d| d.day_ns > created).collect();
             let (forward_mean, forward_half) = daily(&forward.iter().map(|d| d.pnl).collect::<Vec<_>>(), 0.05 / family);
             let forward_lower = forward_half.map(|h| forward_mean - h);
-            let candidate = forward.len() >= MIN_DAYS && forward.iter().map(|d| d.trips).sum::<u32>() >= MIN_TRIPS
+            // Trips a capture gap touched are not evidence: they count neither towards the number nor alone.
+            let candidate = spec.scenarios[slot.scenario].name == judge(spec)
+                && forward.len() >= MIN_DAYS && forward.iter().map(|d| d.observable_trips).sum::<u32>() >= MIN_TRIPS
                 && forward_lower.is_some_and(|lower| lower > 0.0)
                 && forward.iter().map(|d| d.pnl).sum::<f64>() - best_two(&forward) > 0.0
                 && forward.iter().map(|d| d.observable_pnl).sum::<f64>() > 0.0;
             let verdict = if account.trial.stopped.is_some() { "stopped" }
                 else if days == 0 { "starting" }
-                else if trips_per_day < 1.0 { "abstains" }
                 else if candidate { "candidate" }
+                else if trips_per_day < 1.0 { "abstains" }
                 else if half.is_some_and(|h| mean + h < 0.0) { "negative" }
                 else { "inconclusive" };
             out.push(Line {
@@ -178,10 +186,10 @@ fn signed(value: f64) -> String {
 pub fn text(spec: &Spec, coins: &[CoinState], status: &Status, now_ns: i64) -> String {
     let all = lines(spec, coins);
     let scenarios: Vec<&str> = spec.scenarios.iter().map(|s| s.name.as_str()).collect();
-    let judge = if scenarios.contains(&JUDGE) { JUDGE } else { scenarios[0] };
+    let judge = judge(spec);
     let problems = status.problems_at(now_ns);
     let mut out = format!("Avellaneda-Stoikov dry-run grid, paper only     {}\n", format_iso(now_ns));
-    out += &format!("{} coins x {} cells x {} scenarios, {} USDC per account, since {}; forward test since {}\n\n", spec.coins.len(),
+    out += &format!("{} coins x {} cells x {} scenarios, {} USDC per account, since {}; forward test from the day after {}\n\n", spec.coins.len(),
                     spec.cells.len(), scenarios.len(), spec.stake, spec.start, spec.created);
     out += &format!("HEALTH: {}\n", if problems.is_empty() { "ok".to_string() } else { format!("{} PROBLEM(S)", problems.len()) });
     for problem in &problems {
@@ -214,10 +222,11 @@ pub fn text(spec: &Spec, coins: &[CoinState], status: &Status, now_ns: i64) -> S
         }
     }
     out += &format!("\nJudged under {judge}. USDC/day and low 95% describe every complete UTC day (accounts are flat at 00:00);\n\
-                     days an account was stopped or had no gamma are not counted. forward/day and fwd low use only days since the grid was\n\
+                     days an account was stopped or had no gamma are not counted. forward/day and fwd low use only days after the day the grid was\n\
                      created; fwd low is a one-sided bound at 5 % over all {} coin x cell lines together.\n\
-                     candidate = on forward days alone: {MIN_DAYS}+ days, {MIN_TRIPS}+ round trips, fwd low above 0, positive without the two best\n\
-                     trips and on the trips no capture gap touched. It is a reason to freeze the rule and confirm it on later days, not to trade.\n\
+                     candidate = under the judging scenario, on forward days alone: {MIN_DAYS}+ days, {MIN_TRIPS}+ round trips no capture gap touched,\n\
+                     fwd low above 0, positive without the two best trips and on the untouched trips alone. It is a reason to freeze the rule and\n\
+                     confirm it on later days, not to trade.\n\
                      abstains = under one round trip a day.\n", spec.coins.len() * spec.cells.len());
     out
 }
