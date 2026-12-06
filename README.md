@@ -1,7 +1,9 @@
 # Avellaneda–Stoikov market maker for Hyperliquid perps, in Rust (paper only)
 
-A screener, a backtest and a dry-run grid for the constrained flat/long Avellaneda–Stoikov
-policy of the sibling Python project (`../AVELLANEDA_MARKET_MAKING_FREQTRADE`).
+A screener, a backtest and two dry-run grids for the constrained Avellaneda–Stoikov policy
+of the sibling Python project (`../AVELLANEDA_MARKET_MAKING_FREQTRADE`): the flat/long
+policy that bot runs, and a two-sided one (a bid and an ask, long or short one position)
+that Freqtrade cannot run.
 
 It holds no keys, sends no orders and opens no exchange connection. Its only input is the
 public-data archive written by `../HYPERLIQUID_DATA` (mounted read-only). It never goes
@@ -11,10 +13,10 @@ live by itself: it produces evidence for a person to decide on.
 |---|---|
 | Folder | `AVELLANEDA_MARKET_MAKING_RUST` |
 | Compose project | `avellaneda-rust` (`docker-compose.yml`) |
-| Containers | `avmm_grid` (dry-run grid), `avmm_screen` (daily re-screen) |
+| Containers | `avmm_grid` (dry-run grid, flat/long), `avmm_grid2` (the same grid, two-sided), `avmm_screen` (daily re-screen) |
 | Image | `avellaneda_market_making_rust:local`, built from `Dockerfile` |
 | Binary | `avmm` (`calibrate`, `screen`, `follow`, `report`, `health`) |
-| Ports | none; the report is a file, `runtime/grid/report/index.html` |
+| Ports | none; the reports are files, `runtime/grid/report/index.html` and `runtime/grid2/report/index.html` |
 
 ## What runs
 
@@ -35,13 +37,22 @@ parameter cell under one execution scenario on one coin, with 50 USDC.
   - `optimistic`: front of the queue, prints only.
 - A cell is judged under the pessimistic queue at this PC's latency, on complete UTC days.
   Every account is liquidated at 00:00 UTC, so days are separate observations.
-- Only days since the grid was created can make a `candidate`, and the bound they must
-  clear allows for all coin x cell lines being tried at once (see the report's footer).
+- Only complete days after the day the grid was created can make a `candidate`, and only
+  under the judging scenario. It takes 14 days on which the market was observed (a current
+  book at 90 % of the decision instants), 100 round trips no capture gap touched, and a
+  lower bound above zero that allows for all coin x cell lines being tried at once (see
+  the report's footer).
 - rho is the model's risk penalty over the horizon in units of one maker fee. Gamma for a
   rho cell is fixed per coin and day from the median realized volatility of the seven
   days before, so the same rho means the same thing on a quiet and on a wild coin.
 - Parameters (A, k, markout, volatility) are refitted every 15 minutes from the previous
   24 hours and used 15 s after their cutoff.
+
+**`avmm_grid2`** is the same grid (coins, cells, scenarios, rules) with the two-sided
+policy. A flat account rests a bid and an ask, chosen together; it is then long or short
+one position, never more, and manages a short as it manages a long, mirrored. Each cell
+pairs with its flat/long twin in `avmm_grid`. The two grids are two families of
+hypotheses, each with its own bound.
 
 **`avmm_screen`** runs once a day: it ranks every perp in the archive by the fee-net value
 of a maker fill at fixed distances (selection days, then a holdout it never chose on),
@@ -55,12 +66,14 @@ docker compose build            # also runs the unit checks
 docker compose up -d
 docker compose ps               # both services report healthy / unhealthy
 docker compose exec avmm-grid avmm report --dir /data/grid
+docker compose exec avmm-grid2 avmm report --dir /data/grid2
 docker compose logs -f avmm-grid
 ```
 
 Health is more than liveness: `avmm health` fails when the heartbeat stops, when a coin
-falls behind the hub without catching up, or when a coin cannot be read. The same block
-heads the report page. A grid far behind (first start, or after the fleet was stopped) is
+falls behind the hub without catching up, or when a coin cannot be read (an archive that
+is not mounted counts as that, not as an empty market). The same block heads the report
+page, which also says per coin on how many days the market was observed. A grid far behind (first start, or after the fleet was stopped) is
 healthy while it is catching up: it first reads the last day of the archive, then
 advances an hour of market time per step. A market day costs about 200 CPU-seconds, so
 at the fleet's CPU share (0.1 core) a missed day takes about half an hour.
@@ -81,6 +94,7 @@ runtime/grid/status.json          health
 runtime/grid/report/index.html    the report (reloads itself); summary.csv has every account
 runtime/grid/journal/<table>/<day>.jsonl          the open day, fsynced before each checkpoint
 runtime/grid/tables/<table>/date=<day>.parquet    closed days
+runtime/grid2/...                 the two-sided grid, same layout
 runtime/screen/latest/            summary.txt, markets.json, errors.json, status.json
 runtime/obs/                      per coin-day: one-second mids and trades (Parquet)
 preserved/events/...              archive hours of the grid coins, hub layout
@@ -97,9 +111,9 @@ select coin, cell, scenario, count(*) trips, sum(pnl) usdc
 from 'runtime/grid/tables/cycles/*.parquet' group by all order by usdc desc;
 ```
 
-Days from the grid's creation day on were unknown when its coins and cells were chosen.
+Days after the grid's creation day were unknown when its coins and cells were chosen.
 The report shows them separately (`forward/day`, `fwd low`) and takes its `candidate`
-verdict from them alone; earlier days are a backtest.
+verdict from them alone; earlier days, and the creation day, are a backtest.
 
 ## Research commands
 
@@ -123,10 +137,12 @@ From PowerShell, container paths pass unchanged; Git Bash rewrites a leading `/`
 |---|---|
 | `golden_rules`, `golden_hub` | tick and lot rules, and the archive reader, equal the Python ones |
 | `golden_calib` | A, k, markout, volatility and gates equal Python's on three cases; the likelihood is never worse |
-| `golden_quote` | 1,794 decisions of the recursion equal Python's (action, price, value) |
+| `golden_quote` | 1,794 decisions of the recursion without shorts equal Python's (action, price, quantity, value); with shorts, on the same books, the plan is never worth less, quotes stand on their own side of mid, and a short is covered, quoted and held as a long is |
+| `model::two_sided` (unit) | the recursion equals enumerating every plan, flat, long and short, with and without shorts; a mirrored market gives the mirrored plan; a short receives funding |
 | `golden_screen` | the screen equals the saved Python screen |
 | `golden_replay::ledgers_match_python` | the paper exchange reproduces Python's replay fill by fill on 14 cells (558 fills) |
-| `golden_replay` (other two) | the grid's tape conventions give the same ledger except near late rows; each execution flag moves fills the way its definition says, and prints what book fills cost |
+| `golden_replay` (grid tape, flags) | the grid's tape conventions give the same ledger except near late rows; each execution flag moves fills the way its definition says, and prints what book fills cost |
+| `golden_replay` (two-sided) | on a real day reflected about a price, a two-sided account produces the reflected ledger fill for fill (book fills, partial fills, fills that cross from long to short, passive and holding-limit exits, gaps, funding); the 1 % stop and the midnight liquidation close a short as they close a long; the two-sided model stays within one position |
 | `grid` | a follower restarted mid-day and stepped irregularly equals one backtest; day 2 does not depend on day 1 |
 
 Fixtures come from the Python implementation (`golden/gen_*.py`, run in its image). The
@@ -153,12 +169,22 @@ keeps those days).
   counted late; a late print fills nothing and makes the exposure uncertain. An exchange
   time more than 1 s ahead of receipt is rejected and makes the next 15 s uncertain. A
   book older than 2 s is stale.
-- Exposure during a capture gap forces an exit and marks the round trip unobservable.
+- Exposure during a capture gap forces an exit and marks the round trip unobservable. So
+  does a print that reaches a resting order while the book is stale, and an order accepted
+  with no current book (whether it would have been rejected as post-only is unknown).
 - Funding is the asset context's rate just before the hour on its oracle price (it equals
   the settled rate in all 26 hours checked). The Python replay instead reports every hour
   as missing, because archived settlements are stamped a few milliseconds past the hour.
-- An account stops for good after losing 10 USDC from its peak, liquidates a position
-  worth 1 % less than at entry, and holds at most 30 minutes.
+- An account stops for good after losing 10 USDC from its peak, closes a round trip that
+  has lost 1 % of its entry notional, and holds at most 30 minutes.
+- At 00:00 UTC every position is closed at once into the visible book, before that hour's
+  funding. A real exit would take one latency and pay or receive that funding.
+- The re-entry lock runs from the first decision after a round trip to the next boundary
+  of the lock interval, as in the Python bot; the `no_lock` cell still skips one decision.
+- Two-sided: the bid and the ask leave in one request (one latency). A fill larger than
+  the position it meets closes that round trip and opens the next. A short is sized like
+  a long (the stake at the best bid), covered by buying into the asks, and receives the
+  funding a long pays.
 
 ## Known limits
 
@@ -178,5 +204,23 @@ keeps those days).
   stays inside the throttled rate. `equity` rows carry `placed` and `cancelled` counts.
 - Exposure across a hole in the capture (no fresh book for 2 s, or a row more than 30 s
   late) forces an exit and is not counted as observed; the report counts late rows.
-- Not built: a live hub WebSocket feed (the follower reads the archive), two-sided
-  inventory, bootstrap intervals for A and k.
+- An account knows its own fills at once. A real bot learns of them a network delay
+  later: 3.6 % of maker fills fall within 0.5 s before a decision (7.5 % within 1 s), and
+  there the simulated account already quotes its exit where a real one would still
+  re-quote the side that filled. This is optimistic; weigh it when reading a candidate.
+- A decision needs the visible five levels to hold one position (both sides when
+  two-sided); otherwise nothing is sent, also for a protective exit, until they do. The
+  `equity` rows count such decisions (`undecided`): on the thinnest coin, PURR, 0.02 % of
+  them flat/long and 0.07 % two-sided in a week. A marketable order that does not fully
+  execute rests at its limit until the next decision.
+- An invalid archive row (an empty or crossed book) stops that coin until someone looks:
+  the read fails closed, as the Python loader does. None occurred in 64 days of six coins
+  or in the 98-coin screen.
+- The daily bound treats days as independent observations.
+- The two-sided model holds one position each way, takes fills on the two sides within a
+  step as independent, and charges a flat account with two quotes both one-sided risk terms.
+- The markout of a `markout60s` or `markout300s` cell is the mid that long after the
+  start of the 15-s window the fill fell in, not after the fill itself.
+- Not built: a live hub WebSocket feed (the follower replays the same rows from the
+  archive a few minutes later, with the hub's own receipt clock), positions larger than
+  one stake, bootstrap intervals for A and k.

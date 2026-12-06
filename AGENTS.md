@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Rust port of the constrained Avellaneda–Stoikov policy of `../AVELLANEDA_MARKET_MAKING_FREQTRADE`:
-screener, backtest and dry-run grid on Hyperliquid perps. Paper only. [README.md](README.md)
+Rust port of the constrained Avellaneda–Stoikov policy of `../AVELLANEDA_MARKET_MAKING_FREQTRADE`,
+and its two-sided extension: screener, backtest and dry-run grids on Hyperliquid perps. Paper only. [README.md](README.md)
 has the identity table, commands, file layout and what each check establishes.
 
 ## Hard rules
@@ -9,8 +9,8 @@ has the identity table, commands, file layout and what each check establishes.
 - No keys, no signing code, no order or exchange connection in this repository. Its only
   input is the hub archive (`../HYPERLIQUID_DATA/data/hub`, read-only). Do not add a
   direct Hyperliquid feed or a second tick writer.
-- One writer per grid directory. `avmm_grid` owns `runtime/grid`; a second `follow` on it
-  is refused by a file lock. `report` and `health` only read. For experiments use another
+- One writer per grid directory. `avmm_grid` owns `runtime/grid` and `avmm_grid2` owns
+  `runtime/grid2`; a second `follow` on either is refused by a file lock. `report` and `health` only read. For experiments use another
   `--dir`.
 - A grid's specification is frozen at creation (`spec.json`). Changing cells, coins or the
   start day means a new directory, never an edit: the ledger would mix two experiments.
@@ -23,7 +23,7 @@ has the identity table, commands, file layout and what each check establishes.
 ## Layout
 
 - `src/hl` venue rules, `src/data` archive reader, `src/calib` estimator (windows,
-  intensity, markout, volatility, gates), `src/model` the recursion and quote policy,
+  intensity, markout, volatility, gates), `src/model` the quote model and the recursion (flat/long, and two-sided with `shorts`),
   `src/sim` event tape and account (the paper exchange), `src/run` screen, grid, report,
   `src/store` Parquet, observation cache, journal, partition mirror.
 - Equations, units and validity limits sit next to the code that uses them. Known
@@ -52,8 +52,12 @@ For the services: `docker compose build`, `docker compose up -d`, then `docker c
 
 ## Interpreting results
 
-- Days from the grid's creation day on are the forward test, and only they can make a
-  `candidate`; earlier days were known when its coins and cells were chosen.
+- Days after the grid's creation day are the forward test, and only they can make a
+  `candidate`, under the judging scenario; earlier days were known when its coins and
+  cells were chosen. The two grids are two families of hypotheses.
+- With `shorts` off the account and the recursion must stay the Python reference: the
+  golden tests check it, and a rebuilt grid must equal the previous one fill for fill
+  unless a change says why not (`compare` the `fills` and `cycles` tables day by day).
 - The pessimistic scenarios also fill a resting order when the book comes through it
   (`Config::book_fills`); the others, like the Python replay, fill from prints only. The
   first is a bound, the second leaves stale quotes unpunished: read both.
