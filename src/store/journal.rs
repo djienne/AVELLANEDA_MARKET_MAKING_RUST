@@ -26,8 +26,9 @@ pub struct Journal {
     /// Length of every journal file on disk, by `<table>/<day>.jsonl`.
     lengths: BTreeMap<String, u64>,
     open: BTreeMap<String, File>,
-    /// Checkpointed files that were gone at the start: their day was closed by work the
-    /// checkpoint never saw (a crash lost the newer checkpoint but kept the unlink).
+    /// Checkpointed files that were gone at the start, their day's table in place: the day
+    /// was closed by work the checkpoint never saw (a crash lost the newer checkpoint but
+    /// kept the unlink).
     lost: Vec<String>,
 }
 
@@ -81,7 +82,12 @@ impl Journal {
                 }
             }
         }
-        let lost = lengths.keys().filter(|key| !kept.contains_key(*key)).cloned().collect();
+        let lost: Vec<String> = lengths.keys().filter(|key| !kept.contains_key(*key)).cloned().collect();
+        for key in &lost {
+            let (table, file) = key.split_once('/').context("journal key")?;
+            ensure!(tables.join(table).join(format!("date={}.parquet", file.trim_end_matches(".jsonl"))).is_file(),
+                    "{key} is gone and its day has no table: the journal was lost");
+        }
         Ok(Self { dir: dir.into(), tables: tables.into(), lengths: kept, open: BTreeMap::new(), lost })
     }
 
@@ -117,7 +123,7 @@ impl Journal {
             let (path, (table, file)) = (self.dir.join(&key), key.split_once('/').context("journal key")?);
             let target = self.tables.join(table).join(format!("date={}.parquet", file.trim_end_matches(".jsonl")));
             // A lost file's day already has its whole table; what was appended since is only its tail, redone.
-            let superseded = self.lost.contains(&key) && target.is_file();
+            let superseded = self.lost.contains(&key);
             if let Some(batch) = columns(&std::fs::read_to_string(&path)?)?.filter(|_| !superseded) {
                 let delta: Vec<&str> = batch.schema_ref().fields().iter().map(|f| f.name().as_str()).filter(|name| name.ends_with("_ns")).collect();
                 std::fs::create_dir_all(target.parent().context("table directory")?)?;
@@ -164,6 +170,7 @@ mod tests {
         redo.append("fills", 0, r#"{"coin":"MNT","time_ns":8}"#).unwrap();
         redo.sync().unwrap();
         redo.close_days_before(DAY).unwrap();
+        assert!(Journal::open(&dir, &tables, BTreeMap::from([("fills/1970-01-03.jsonl".to_string(), 9)])).is_err(), "gone, and no table");
         let (batches, _) = parquet::read(&tables.join("fills/date=1970-01-01.parquet")).unwrap();
         let batch = &batches[0];
         assert_eq!(batch.schema().fields().iter().map(|f| format!("{}:{}", f.name(), f.data_type())).collect::<Vec<_>>(),

@@ -19,7 +19,7 @@ fn spec(start: &str) -> Spec {
     let base = Spec::default_grid(vec!["MNT".into()], start);
     let cells: Vec<Cell> = base.cells.into_iter().filter(|c| ["base", "rho1", "markout60s", "no_markout", "keep_quote"].contains(&c.name.as_str())).collect();
     assert_eq!(cells.len(), 5);
-    let scenario = |name: &str, queue, latency| Scenario { name: name.into(), queue, latency };
+    let scenario = |name: &str, queue, latency| Scenario { name: name.into(), queue, latency, book_fills: name.starts_with("pessimistic") };
     Spec { cells, scenarios: vec![scenario("pessimistic_1s", Queue::RiskAverse, Latency::Fixed(1.0)),
                                   scenario("optimistic_1s", Queue::FrontOfQueue, Latency::Fixed(1.0)),
                                   scenario("pessimistic_jitter", Queue::RiskAverse, Latency::LogNormal { median: 0.95, sigma: 0.25 })], ..base }

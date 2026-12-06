@@ -27,9 +27,12 @@ parameter cell under one execution scenario on one coin, with 50 USDC.
   15-s markout, 15-min re-entry lock, cancel/replace every 15 s): the risk ratio rho
   (0.1, 1, 10), the planning horizon (10, 60 min), the markout horizon (60, 300 s, none),
   no re-entry lock, and keeping an unchanged quote.
-- Scenarios cross a queue model (pessimistic, PowerProb(2), front of queue) with a
-  latency measured on real orders (Tokyo, this PC). They are not hypotheses: they show how
-  much of a result is the execution assumption.
+- Scenarios cross an execution assumption with a latency measured on real orders (Tokyo,
+  this PC). They are not hypotheses: they show how much of a result is the assumption.
+  Neighbours differ by one thing:
+  - `pessimistic`: back of the queue, and hit whenever the book comes through the order;
+  - `central`: PowerProb(2) queue, filled by prints only (the Python replay's rule);
+  - `optimistic`: front of the queue, prints only.
 - A cell is judged under the pessimistic queue at this PC's latency, on complete UTC days.
   Every account is liquidated at 00:00 UTC, so days are separate observations.
 - Only days since the grid was created can make a `candidate`, and the bound they must
@@ -128,12 +131,16 @@ keeps those days).
 
 ## Model and simulation conventions
 
-- Fills come from public prints (at our price once the queue ahead is consumed, or
-  through our price, never more than the print) and from books: when the other side is
-  quoted at or through a resting order, that order was hit, print or no print. The Python
-  replay has prints only. On the two test days that understated the loss of the
-  no-markout cell 7-fold on MNT (-0.19 -> -1.31 USDC) and 2.6-fold on PAXG, where 51 of
-  52 fills came this way. No market impact, no hidden liquidity.
+- Fills come from public prints: at our price once the queue ahead is consumed, or
+  through our price, never more than the print. No market impact, no hidden liquidity.
+- The pessimistic scenarios also fill an order when a book shows the other side quoted at
+  or through its price. That is a bound, not a fact: a taker trading through the order
+  already fills it by its print, so these extra fills need a counterparty the tape does
+  not show (a repricing maker whose order is not post-only). The truth lies between the
+  two rules. On the two test days the no-markout cell lost 0.19 USDC with prints only and
+  1.31 with book fills on MNT (22 such fills, 5 of them followed within 17 s by a print
+  that could have filled the order anyway), and 0.23 against 0.59 on PAXG (51 of 52
+  fills, 19 followed by such a print). The `fills` table marks them (`book`).
 - A decision sees only books already received; an order takes effect one latency later;
   a cancelled order stays exposed until its cancellation does.
 - A row received more than 2 s after its exchange time takes effect at its receipt and is
@@ -154,9 +161,9 @@ keeps those days).
 - The planner has no holding-age state, so `plan60m` plans past the 30-min limit the
   account still enforces.
 - Latency spread on this PC is assumed (0.25 log units); only its median was measured.
-- The model and the screen still learn fill rates and markouts from prints alone, so they
-  do not expect the book fills the paper exchange charges. A model cell therefore quotes
-  more boldly than it would if it knew; the screen's fill values are optimistic.
+- The model and the screen learn fill rates and markouts from prints alone. That agrees
+  with the central and optimistic scenarios; under the pessimistic ones a cell meets fills
+  it did not plan for. The screen's fill values are on the prints-only side.
 - The report is read daily, which its bounds do not allow for. Confirm a candidate on
   later days with one decision.
 - Hyperliquid's address rate limit (10,000 requests plus one per USDC traded, then one

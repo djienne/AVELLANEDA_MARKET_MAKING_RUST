@@ -72,6 +72,8 @@ pub struct Scenario {
     pub name: String,
     pub queue: Queue,
     pub latency: Latency,
+    /// `Config::book_fills`: an order the book came through is taken as hit.
+    pub book_fills: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -89,8 +91,11 @@ pub struct Spec {
 
 impl Spec {
     /// One factor at a time around the reference cell (gamma 2, 30-min horizon, 15-s
-    /// markout, 15-min re-entry lock, cancel/replace), under pessimistic, central and
-    /// optimistic queues at two measured latencies.
+    /// markout, 15-min re-entry lock, cancel/replace), under three execution assumptions
+    /// at two measured latencies. Neighbours differ by one assumption:
+    ///   pessimistic  back of the queue; hit whenever the book comes through the order
+    ///   central      PowerProb(2) queue; filled by prints only (the Python replay's rule)
+    ///   optimistic   front of the queue; prints only
     pub fn default_grid(coins: Vec<String>, start: &str) -> Self {
         let base = Cell { name: "base".into(), rho: None, gamma_usdc: default_gamma(), planning_seconds: HORIZON,
                           markout_seconds: Some(STEP), lock_seconds: 900, keep_unchanged: false };
@@ -115,9 +120,9 @@ impl Spec {
         // +-1.9 sigma of 20 draws, so sigma = ln(606/439)/3.7 = 0.09. This PC: about 950 ms
         // per action; its spread was not measured, 0.25 is an assumption.
         let latencies = [("tokyo", Latency::LogNormal { median: 0.52, sigma: 0.09 }), ("windows", Latency::LogNormal { median: 0.95, sigma: 0.25 })];
-        let queues = [("pessimistic", Queue::RiskAverse), ("central", Queue::PowerProb(2.0)), ("optimistic", Queue::FrontOfQueue)];
-        let scenarios = queues.iter().flat_map(|(q, queue)| latencies.iter().map(move |(l, latency)|
-            Scenario { name: format!("{q}_{l}"), queue: *queue, latency: *latency })).collect();
+        let queues = [("pessimistic", Queue::RiskAverse, true), ("central", Queue::PowerProb(2.0), false), ("optimistic", Queue::FrontOfQueue, false)];
+        let scenarios = queues.iter().flat_map(|(q, queue, book_fills)| latencies.iter().map(move |(l, latency)|
+            Scenario { name: format!("{q}_{l}"), queue: *queue, latency: *latency, book_fills: *book_fills })).collect();
         Self { coins, start: start.into(), created: format_iso(crate::time::now_ns())[..10].to_string(), stake: STAKE, cells, scenarios }
     }
 
@@ -139,7 +144,7 @@ impl Spec {
         // FNV-1a of the account's name: each account draws its own latencies, reproducibly.
         let seed = format!("{coin}/{}/{}", cell.name, scenario.name).bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
         Config { strategy: Strategy::Model(policy), variant: cell.markout_seconds.map_or(0, |h| horizons.iter().position(|x| *x == h).unwrap_or(0)),
-                 latency: scenario.latency, queue: scenario.queue, post_only: true, book_fills: true,
+                 latency: scenario.latency, queue: scenario.queue, post_only: true, book_fills: scenario.book_fills,
                  post_only_exits: true, keep_unchanged: cell.keep_unchanged, trial_days: None, seed }
     }
 }
@@ -396,7 +401,7 @@ impl CoinRun {
                 slot.today.fills += 1;
                 slot.today.maker_fills += u32::from(fill.maker);
                 lines.push(("fills", json!({"coin": coin, "cell": cell, "scenario": scenario, "time_ns": fill.time_ns, "buy": fill.buy,
-                                            "quantity": fill.quantity, "price": fill.price, "fee": fill.fee, "maker": fill.maker}).to_string()));
+                                            "quantity": fill.quantity, "price": fill.price, "fee": fill.fee, "maker": fill.maker, "book": fill.book}).to_string()));
             }
             for cycle in account.cycles.drain(..) {
                 slot.today.pnl += cycle.pnl;

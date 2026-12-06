@@ -242,10 +242,17 @@ fn execution_flags_move_fills_the_expected_way() {
         let (_, optimistic) = replay(data, tape, "front of queue", Config { queue: Queue::FrontOfQueue, ..base });
         assert!(pessimistic <= central && central <= optimistic, "maker fills are ordered by queue model: {pessimistic} {central} {optimistic}");
         assert!(pessimistic < optimistic, "the queue model must matter on a day with fills");
-        // Quotes that came through a resting order without a print: how often, and what they cost.
+        // Quotes that came through a resting order without a print: how often, what they
+        // cost, and how many a taker's print would have filled anyway within the quote's
+        // life (15 s and a cancel). The rest rest on the assumption alone.
         let (swept, _) = replay(data, tape, "book fills", Config { book_fills: true, ..base });
-        let (swept_optimistic, _) = replay(data, tape, "book fills, front", Config { book_fills: true, queue: Queue::FrontOfQueue, ..base });
-        assert!(swept.swept + swept_optimistic.swept > 0, "a day of 15-s quotes at the touch is crossed by the book at least once");
+        let book: Vec<_> = swept.fills.iter().filter(|f| f.book).collect();
+        let printed = book.iter().filter(|f| data.trades.iter().any(|t| {
+            let at = t.exchange_ms * 1_000_000;
+            at >= f.time_ns && at <= f.time_ns + 17 * SECOND && t.buy != f.buy && if f.buy { t.px <= f.price + 1e-12 } else { t.px >= f.price - 1e-12 }
+        })).count();
+        println!("{} book fills: {} of {} fills; {printed} followed within 17 s by a print at or through their price", data.fx.coin, book.len(), swept.fills.len());
+        assert!(!book.is_empty() && book.iter().all(|f| f.maker) && book.len() as u64 == swept.swept, "book fills are maker fills, and counted");
     }
     let run = |name: &str, cfg: Config| replay(&data, &tape, name, cfg);
     let (reference, _) = run("risk-averse 1s", base);

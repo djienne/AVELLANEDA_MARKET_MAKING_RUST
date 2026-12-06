@@ -54,8 +54,9 @@ For the services: `docker compose build`, `docker compose up -d`, then `docker c
 
 - Days from the grid's creation day on are the forward test, and only they can make a
   `candidate`; earlier days were known when its coins and cells were chosen.
-- The grid fills resting orders from books that come through them as well as from prints
-  (`Config::book_fills`). Reference mode, which matches the Python replay, does not.
+- The pessimistic scenarios also fill a resting order when the book comes through it
+  (`Config::book_fills`); the others, like the Python replay, fill from prints only. The
+  first is a bound, the second leaves stale quotes unpunished: read both.
 - A `candidate` verdict is a reason to freeze one rule and confirm it on later days with a
   single decision (the pattern of the Python repo's `FROZEN.md`), not to trade.
 - Cells that abstain or lose are results. Do not tune cells until one looks profitable.

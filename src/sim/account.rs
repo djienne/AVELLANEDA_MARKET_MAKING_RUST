@@ -61,9 +61,11 @@ pub struct Config {
     pub post_only: bool,
     /// Passive exits are post-only too. The reference lets them cross as takers.
     pub post_only_exits: bool,
-    /// A book that shows the other side at or through a resting order fills it. The
-    /// reference fills from prints only, and so misses the fills that hurt most: quotes
-    /// that move through ours without a trade.
+    /// A book that shows the other side at or through a resting order fills it. This is
+    /// the pessimistic bound, not a fact: prints already fill such an order when a taker
+    /// trades through it, so these extra fills need a counterparty the tape does not show
+    /// (a repricing maker whose order is not post-only). Without it (the reference) a
+    /// stale quote the market left behind is never picked off unless a print says so.
     pub book_fills: bool,
     /// Leave a resting order alone when the new decision repeats its side and price,
     /// instead of cancelling and replacing it every 15 s.
@@ -90,6 +92,9 @@ pub struct Fill {
     pub price: f64,
     pub fee: f64,
     pub maker: bool,
+    /// Filled by a book that came through the order, not by a print (`Config::book_fills`).
+    #[serde(default)]
+    pub book: bool,
 }
 
 /// One round trip, flat to flat.
@@ -298,7 +303,7 @@ impl Account {
         self.fees += cost;
         self.cash += if buy { -amount * price - cost } else { amount * price - cost };
         self.quantity += if buy { amount } else { -amount };
-        self.fills.push(Fill { time_ns: at, buy, quantity: amount, price, fee: cost, maker });
+        self.fills.push(Fill { time_ns: at, buy, quantity: amount, price, fee: cost, maker, book: false });
         if self.quantity < 1e-10 {
             self.quantity = 0.0;
             self.cycles.push(Cycle { entry_ns: self.first_fill.unwrap_or(at), exit_ns: at, pnl: self.cash - self.cycle_cash,
@@ -326,9 +331,9 @@ impl Account {
         self.order = Some(order);
     }
 
-    /// The other side now stands at or through our resting price, which a real order there
-    /// would not allow: it was hit. It fills at its own price, as maker, up to the size
-    /// that came through. A book older than the order (a late one) says nothing about it.
+    /// The other side now stands at or through our resting price: taken as hit (see
+    /// `Config::book_fills`). It fills at its own price, as maker, up to the size that
+    /// came through. A book older than the order (a late one) says nothing about it.
     fn sweep(&mut self, at: i64, book: &Book, m: &Market) {
         let Some(mut order) = self.order.take_if(|o| o.active && o.since_ns <= event_ns(book)) else { return };
         let side = if order.buy { &book.asks } else { &book.bids };
@@ -336,8 +341,10 @@ impl Account {
             .map(|i| side.sz[i]).sum();
         let amount = order.remaining.min(through).min(if order.buy { order.remaining } else { self.quantity });
         if amount > 1e-12 {
-            self.swept += 1;
+            let before = self.fills.len();
             self.fill(at, order.buy, amount, order.price, false, order.uncertain, m);
+            self.fills[before..].iter_mut().for_each(|fill| fill.book = true);
+            self.swept += 1;
             order.remaining -= amount;
         }
         if order.remaining >= 1e-10 {
