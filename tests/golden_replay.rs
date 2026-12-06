@@ -228,8 +228,8 @@ fn execution_flags_move_fills_the_expected_way() {
     let replay = |data: &Data, tape: &Tape, name: &str, cfg: Config| {
         let account = data.replay(tape, cfg);
         let maker = account.fills.iter().filter(|f| f.maker).count();
-        println!("{} {name:22} fills {:3} maker {maker:3} trips {:3} net {:+.4} funding {:+.6} placed {} cancelled {} rejected {} errors {:?}", data.fx.coin,
-                 account.fills.len(), account.cycles.len(), account.cash, account.funding_paid, account.placed, account.cancelled, account.rejected, account.errors);
+        println!("{} {name:22} fills {:3} maker {maker:3} swept {:3} trips {:3} net {:+.4} funding {:+.6} placed {} cancelled {} rejected {} errors {:?}", data.fx.coin,
+                 account.fills.len(), account.swept, account.cycles.len(), account.cash, account.funding_paid, account.placed, account.cancelled, account.rejected, account.errors);
         ledger_closes(&account, name);
         (account, maker)
     };
@@ -242,6 +242,10 @@ fn execution_flags_move_fills_the_expected_way() {
         let (_, optimistic) = replay(data, tape, "front of queue", Config { queue: Queue::FrontOfQueue, ..base });
         assert!(pessimistic <= central && central <= optimistic, "maker fills are ordered by queue model: {pessimistic} {central} {optimistic}");
         assert!(pessimistic < optimistic, "the queue model must matter on a day with fills");
+        // Quotes that came through a resting order without a print: how often, and what they cost.
+        let (swept, _) = replay(data, tape, "book fills", Config { book_fills: true, ..base });
+        let (swept_optimistic, _) = replay(data, tape, "book fills, front", Config { book_fills: true, queue: Queue::FrontOfQueue, ..base });
+        assert!(swept.swept + swept_optimistic.swept > 0, "a day of 15-s quotes at the touch is crossed by the book at least once");
     }
     let run = |name: &str, cfg: Config| replay(&data, &tape, name, cfg);
     let (reference, _) = run("risk-averse 1s", base);

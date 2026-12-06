@@ -18,8 +18,9 @@ live by itself: it produces evidence for a person to decide on.
 
 ## What runs
 
-**`avmm_grid`** advances simulated accounts through the hub archive, about two minutes
-behind the market, and resumes from its checkpoint after a restart. An account is one
+**`avmm_grid`** advances simulated accounts through the hub archive, two to three minutes
+behind the market (it reads only what the hub has certainly finished publishing), and
+resumes from its checkpoint after a restart. An account is one
 parameter cell under one execution scenario on one coin, with 50 USDC.
 
 - Cells vary one thing around the reference policy (gamma 2, 30-min planning horizon,
@@ -31,6 +32,8 @@ parameter cell under one execution scenario on one coin, with 50 USDC.
   much of a result is the execution assumption.
 - A cell is judged under the pessimistic queue at this PC's latency, on complete UTC days.
   Every account is liquidated at 00:00 UTC, so days are separate observations.
+- Only days since the grid was created can make a `candidate`, and the bound they must
+  clear allows for all coin x cell lines being tried at once (see the report's footer).
 - rho is the model's risk penalty over the horizon in units of one maker fee. Gamma for a
   rho cell is fixed per coin and day from the median realized volatility of the seven
   days before, so the same rho means the same thing on a quiet and on a wild coin.
@@ -88,7 +91,8 @@ from 'runtime/grid/tables/cycles/*.parquet' group by all order by usdc desc;
 ```
 
 Days from the grid's creation day on were unknown when its coins and cells were chosen.
-The report shows them separately (`forward/day`); earlier days are a backtest.
+The report shows them separately (`forward/day`, `fwd low`) and takes its `candidate`
+verdict from them alone; earlier days are a backtest.
 
 ## Research commands
 
@@ -115,7 +119,7 @@ From PowerShell, container paths pass unchanged; Git Bash rewrites a leading `/`
 | `golden_quote` | 1,794 decisions of the recursion equal Python's (action, price, value) |
 | `golden_screen` | the screen equals the saved Python screen |
 | `golden_replay::ledgers_match_python` | the paper exchange reproduces Python's replay fill by fill on 14 cells (558 fills) |
-| `golden_replay` (other two) | the grid's tape conventions give the same ledger except near late rows; each execution flag moves fills the way its definition says |
+| `golden_replay` (other two) | the grid's tape conventions give the same ledger except near late rows; each execution flag moves fills the way its definition says, and prints what book fills cost |
 | `grid` | a follower restarted mid-day and stepped irregularly equals one backtest; day 2 does not depend on day 1 |
 
 Fixtures come from the Python implementation (`golden/gen_*.py`, run in its image). The
@@ -124,13 +128,18 @@ keeps those days).
 
 ## Model and simulation conventions
 
-- Fills come from public prints only: at our price once the queue ahead is consumed, or
-  through our price, never more than the print. No market impact, no hidden liquidity.
+- Fills come from public prints (at our price once the queue ahead is consumed, or
+  through our price, never more than the print) and from books: when the other side is
+  quoted at or through a resting order, that order was hit, print or no print. The Python
+  replay has prints only. On the two test days that understated the loss of the
+  no-markout cell 7-fold on MNT (-0.19 -> -1.31 USDC) and 2.6-fold on PAXG, where 51 of
+  52 fills came this way. No market impact, no hidden liquidity.
 - A decision sees only books already received; an order takes effect one latency later;
   a cancelled order stays exposed until its cancellation does.
 - A row received more than 2 s after its exchange time takes effect at its receipt and is
-  counted late. An exchange time more than 1 s ahead of receipt is rejected and makes the
-  next 15 s uncertain. A book older than 2 s is stale.
+  counted late. A late print fills nothing (books since then already show what it took)
+  and makes the exposure uncertain. An exchange time more than 1 s ahead of receipt is
+  rejected and makes the next 15 s uncertain. A book older than 2 s is stale.
 - Exposure during a capture gap forces an exit and marks the round trip unobservable.
 - Funding is the asset context's rate just before the hour on its oracle price (it equals
   the settled rate in all 26 hours checked). The Python replay instead reports every hour
@@ -145,5 +154,16 @@ keeps those days).
 - The planner has no holding-age state, so `plan60m` plans past the 30-min limit the
   account still enforces.
 - Latency spread on this PC is assumed (0.25 log units); only its median was measured.
+- The model and the screen still learn fill rates and markouts from prints alone, so they
+  do not expect the book fills the paper exchange charges. A model cell therefore quotes
+  more boldly than it would if it knew; the screen's fill values are optimistic.
+- The report is read daily, which its bounds do not allow for. Confirm a candidate on
+  later days with one decision.
+- Hyperliquid's address rate limit (10,000 requests plus one per USDC traded, then one
+  request per 10 s; cancels have a higher cap) is not simulated. A 50-USDC account that
+  requotes every 15 s would exhaust the budget within days, but one placement per 15 s
+  stays inside the throttled rate. `equity` rows carry `placed` and `cancelled` counts.
+- A row received late (the hub lagged 20-60 s on some early-October days; the report
+  counts them) marks exposure uncertain and forces an exit, so those days measure less.
 - Not built: a live hub WebSocket feed (the follower reads the archive), two-sided
-  inventory, an address rate-limit budget, bootstrap intervals for A and k.
+  inventory, bootstrap intervals for A and k.

@@ -61,6 +61,10 @@ pub struct Config {
     pub post_only: bool,
     /// Passive exits are post-only too. The reference lets them cross as takers.
     pub post_only_exits: bool,
+    /// A book that shows the other side at or through a resting order fills it. The
+    /// reference fills from prints only, and so misses the fills that hurt most: quotes
+    /// that move through ours without a trade.
+    pub book_fills: bool,
     /// Leave a resting order alone when the new decision repeats its side and price,
     /// instead of cancelling and replacing it every 15 s.
     pub keep_unchanged: bool,
@@ -73,7 +77,7 @@ impl Config {
     /// The reference replay: model policy, 1-s latency, pessimistic queue, post-only entries.
     pub fn reference() -> Self {
         Self { strategy: Strategy::Model(Policy::default()), variant: 0, latency: Latency::Fixed(1.0), queue: Queue::RiskAverse,
-               post_only: true, post_only_exits: false, keep_unchanged: false,
+               post_only: true, post_only_exits: false, book_fills: false, keep_unchanged: false,
                trial_days: Some(7), seed: 0 }
     }
 }
@@ -193,6 +197,9 @@ pub struct Account {
     pub cancelled: u64,
     /// Post-only orders the venue would have rejected.
     pub rejected: u64,
+    /// Fills from a book that came through a resting order (see `Config::book_fills`).
+    #[serde(default)]
+    pub swept: u64,
 }
 
 fn event_ns(book: &Book) -> i64 {
@@ -220,7 +227,7 @@ impl Account {
                pending_cancel: false, first_fill: None, cycle_cash: 0.0, cycle_notional: 0.0, cooldown_ns: 0, closed_pending: false,
                cycle_uncertain: false, force_gap_exit: false, trial: Trial::default(), paused: false, rng: cfg.seed, fills: Vec::new(),
                cycles: Vec::new(), errors: BTreeSet::new(), gap_events: 0, liquidation_pnl: None, peak_pnl: 0.0, max_drawdown: 0.0,
-               placed: 0, cancelled: 0, rejected: 0 }
+               placed: 0, cancelled: 0, rejected: 0, swept: 0 }
     }
 
     fn params<'a>(&self, m: &'a Market) -> Option<&'a Params> {
@@ -317,6 +324,25 @@ impl Account {
             }
         }
         self.order = Some(order);
+    }
+
+    /// The other side now stands at or through our resting price, which a real order there
+    /// would not allow: it was hit. It fills at its own price, as maker, up to the size
+    /// that came through. A book older than the order (a late one) says nothing about it.
+    fn sweep(&mut self, at: i64, book: &Book, m: &Market) {
+        let Some(mut order) = self.order.take_if(|o| o.active && o.since_ns <= event_ns(book)) else { return };
+        let side = if order.buy { &book.asks } else { &book.bids };
+        let through: f64 = (0..side.n).take_while(|i| if order.buy { side.px[*i] <= order.price } else { side.px[*i] >= order.price })
+            .map(|i| side.sz[i]).sum();
+        let amount = order.remaining.min(through).min(if order.buy { order.remaining } else { self.quantity });
+        if amount > 1e-12 {
+            self.swept += 1;
+            self.fill(at, order.buy, amount, order.price, false, order.uncertain, m);
+            order.remaining -= amount;
+        }
+        if order.remaining >= 1e-10 {
+            self.order = Some(order);
+        }
     }
 
     /// Re-estimate the queue ahead from a new book.
@@ -424,10 +450,14 @@ impl Account {
         let at = event.at_ns;
         match event.kind {
             Kind::Book { index, gap } => {
+                let book = &tape.books[index as usize];
                 if gap {
                     self.capture_gap(BOOK_GAP);
                 }
-                self.update_queue(&tape.books[index as usize]);
+                if self.cfg.book_fills {
+                    self.sweep(at, book, m);
+                }
+                self.update_queue(book);
             }
             Kind::UncertainClock { .. } => self.capture_gap("Rejected clock during order/inventory exposure"),
             Kind::Loop => {
@@ -445,13 +475,11 @@ impl Account {
                     self.pending.push((at, Dynamic::Cancel));
                 }
             }
-            Kind::Trade { buy, px, sz, event_ns } => {
-                // A print we learn of late happened in the past: what it did to us then is unknown.
-                if event_ns < at {
-                    self.capture_gap("Late print during order/inventory exposure");
-                }
-                self.print(at, buy, px, sz, event_ns, m);
-            }
+            // A print we learn of late happened in the past. Books since then already show
+            // what it took from the queue, and whether it reached us is unknown: it fills
+            // nothing and makes the exposure uncertain.
+            Kind::Trade { event_ns, .. } if event_ns < at => self.capture_gap("Late print during order/inventory exposure"),
+            Kind::Trade { buy, px, sz, .. } => self.print(at, buy, px, sz, m),
             Kind::Funding { rate, mark } if self.quantity != 0.0 => {
                 match mark.filter(|p| p.is_finite()).or_else(|| m.physical.as_ref().map(Book::mid)) {
                     Some(price) => {
@@ -466,7 +494,9 @@ impl Account {
             Kind::Terminal => {
                 self.order = None;
                 if self.mark(at, m.physical.as_ref(), m).is_none() {
-                    self.errors.insert("Terminal liquidation unobservable".into());
+                    // No fresh book to sell into: the position leaves at the first chance and
+                    // its round trip, which now spans two evaluation blocks, is not counted as observed.
+                    self.capture_gap("Terminal liquidation unobservable");
                     return;
                 }
                 if let (true, Some(book), Some(p)) = (self.quantity != 0.0, m.physical.as_ref(), self.params(m)) {
@@ -486,10 +516,9 @@ impl Account {
         matches!((plan, &self.order), (Some((buy, price, ..)), Some(order)) if order.buy == buy && (order.price - price).abs() < 1e-12)
     }
 
-    /// A public print against our resting order. It cannot fill an order the venue
-    /// accepted after it traded (possible only for a print received late).
-    fn print(&mut self, at: i64, buy: bool, px: f64, sz: f64, event_ns: i64, m: &Market) {
-        if !self.order.as_ref().is_some_and(|o| o.active && o.since_ns <= event_ns) {
+    /// A public print against our resting order.
+    fn print(&mut self, at: i64, buy: bool, px: f64, sz: f64, m: &Market) {
+        if !self.order.as_ref().is_some_and(|o| o.active) {
             return;
         }
         let Some(mut order) = self.order.take() else { return };
@@ -579,33 +608,48 @@ mod tests {
         assert_eq!((ahead(Queue::RiskAverse, None), ahead(Queue::PowerProb(2.0), None), ahead(Queue::FrontOfQueue, None)), (5.0, 5.0, 0.0));
     }
 
-    /// A print received late happened in the past. It cannot touch an order the venue
-    /// accepted after it traded; an order that was already resting is hit, and marked
-    /// uncertain because we learnt of the trade late.
+    fn resting(cfg: Config, buy: bool, price: f64, since_ns: i64) -> Account {
+        let mut account = Account::new(cfg);
+        account.order = Some(Order { id: 1, buy, price, remaining: 1.0, active: true, since_ns, ahead: Some(5.0), uncertain: false,
+                                     passive: true, level: 5.0, printed: 0.0 });
+        account
+    }
+
+    /// A print received late happened in the past: it takes nothing from the queue (books
+    /// since then already did) and makes the order uncertain. An on-time print counts.
     #[test]
-    fn a_late_print_cannot_fill_an_order_placed_after_it_traded() {
-        let (market, tape, second) = (Market::new("X/USDC:USDC", 1), Tape::default(), SECOND);
-        let resting = |since_ns: i64| {
-            let mut account = Account::new(Config::reference());
-            account.order = Some(Order { id: 1, buy: true, price: 99.0, remaining: 1.0, active: true, since_ns, ahead: Some(5.0), uncertain: false,
-                                         passive: true, level: 5.0, printed: 0.0 });
-            account
+    fn a_late_print_only_makes_the_exposure_uncertain() {
+        let (market, tape) = (Market::new("X/USDC:USDC", 1), Tape::default());
+        let print = |event_ns: i64| Event { at_ns: 20 * SECOND, kind: Kind::Trade { buy: false, px: 99.0, sz: 2.0, event_ns } };
+        let mut late = resting(Config::reference(), true, 99.0, SECOND);
+        late.handle(&print(5 * SECOND), &market, &tape);
+        let order = late.order.clone().unwrap();
+        assert_eq!((order.ahead, order.printed, order.uncertain), (Some(5.0), 0.0, true));
+        assert!(late.errors.contains("Late print during order/inventory exposure"));
+
+        let mut on_time = resting(Config::reference(), true, 99.0, SECOND);
+        on_time.handle(&print(20 * SECOND), &market, &tape);
+        assert_eq!((on_time.order.clone().unwrap().ahead, on_time.errors.len()), (Some(3.0), 0));
+    }
+
+    /// Asks at or below a resting bid mean the bid was hit, print or no print: 0.4 came
+    /// through, so 0.4 of the order is gone. The reference (prints only) leaves it whole,
+    /// and so does a book older than the order.
+    #[test]
+    fn a_book_through_a_resting_order_hits_it() {
+        let side = |px: f64, sz: f64| crate::data::hub::Side { n: 1, px: [px, 0.0, 0.0, 0.0, 0.0], sz: [sz, 0.0, 0.0, 0.0, 0.0] };
+        let book = |ms: i64, bid: f64, ask: f64| Book { exchange_ms: Some(ms), received_ns: ms * 1_000_000, bids: side(bid, 0.4), asks: side(ask, 0.4) };
+        let tape = Tape { books: vec![book(10_000, 98.0, 98.9), book(10_000, 98.0, 99.5), book(5_000, 98.0, 98.9)], ..Tape::default() };
+        let market = Market::new("X/USDC:USDC", 1);
+        let after = |cfg: Config, index: u32| {
+            let mut account = resting(cfg, true, 99.0, 8 * SECOND);
+            account.handle(&Event { at_ns: 10 * SECOND, kind: Kind::Book { index, gap: false } }, &market, &tape);
+            (account.order.unwrap().remaining, account.swept)
         };
-        // A sell of 2 at our bid, traded at 5 s, received at 20 s.
-        let late = Event { at_ns: 20 * second, kind: Kind::Trade { buy: false, px: 99.0, sz: 2.0, event_ns: 5 * second } };
-        let mut placed_after = resting(10 * second);
-        placed_after.handle(&late, &market, &tape);
-        let order = placed_after.order.clone().unwrap();
-        assert_eq!((order.ahead, order.printed), (Some(5.0), 0.0), "the trade happened before the order existed");
-        assert!(order.uncertain && placed_after.errors.contains("Late print during order/inventory exposure"));
-
-        let mut resting_before = resting(second);
-        resting_before.handle(&late, &market, &tape);
-        assert_eq!(resting_before.order.clone().unwrap().ahead, Some(3.0), "an order resting when it traded is hit");
-
-        let on_time = Event { at_ns: 20 * second, kind: Kind::Trade { buy: false, px: 99.0, sz: 2.0, event_ns: 20 * second } };
-        let mut account = resting(10 * second);
-        account.handle(&on_time, &market, &tape);
-        assert_eq!((account.order.clone().unwrap().ahead, account.errors.len()), (Some(3.0), 0));
+        let grid = Config { book_fills: true, ..Config::reference() };
+        assert!((after(grid, 0).0 - 0.6).abs() < 1e-12 && after(grid, 0).1 == 1, "asks at 98.9 came through the bid at 99");
+        assert_eq!(after(grid, 1), (1.0, 0), "asks above the bid leave it alone");
+        assert_eq!(after(grid, 2), (1.0, 0), "a book from before the order existed");
+        assert_eq!(after(Config::reference(), 0), (1.0, 0), "the reference fills from prints only");
     }
 }

@@ -26,6 +26,9 @@ pub struct Journal {
     /// Length of every journal file on disk, by `<table>/<day>.jsonl`.
     lengths: BTreeMap<String, u64>,
     open: BTreeMap<String, File>,
+    /// Checkpointed files that were gone at the start: their day was closed by work the
+    /// checkpoint never saw (a crash lost the newer checkpoint but kept the unlink).
+    lost: Vec<String>,
 }
 
 fn date(day_ns: i64) -> String {
@@ -78,7 +81,8 @@ impl Journal {
                 }
             }
         }
-        Ok(Self { dir: dir.into(), tables: tables.into(), lengths: kept, open: BTreeMap::new() })
+        let lost = lengths.keys().filter(|key| !kept.contains_key(*key)).cloned().collect();
+        Ok(Self { dir: dir.into(), tables: tables.into(), lengths: kept, open: BTreeMap::new(), lost })
     }
 
     pub fn append(&mut self, table: &str, day_ns: i64, line: &str) -> Result<()> {
@@ -87,6 +91,7 @@ impl Journal {
             let path = self.dir.join(&key);
             std::fs::create_dir_all(path.parent().context("journal directory")?)?;
             self.open.insert(key.clone(), OpenOptions::new().create(true).append(true).open(&path).with_context(|| path.display().to_string())?);
+            crate::run::grid::sync_directory(&path);
         }
         let file = self.open.get_mut(&key).context("journal file")?;
         file.write_all(line.as_bytes())?;
@@ -110,9 +115,11 @@ impl Journal {
         for key in self.lengths.keys().filter(|key| key.split_once('/').is_some_and(|(_, file)| file < today.as_str())).cloned().collect::<Vec<_>>() {
             self.open.remove(&key);
             let (path, (table, file)) = (self.dir.join(&key), key.split_once('/').context("journal key")?);
-            if let Some(batch) = columns(&std::fs::read_to_string(&path)?)? {
+            let target = self.tables.join(table).join(format!("date={}.parquet", file.trim_end_matches(".jsonl")));
+            // A lost file's day already has its whole table; what was appended since is only its tail, redone.
+            let superseded = self.lost.contains(&key) && target.is_file();
+            if let Some(batch) = columns(&std::fs::read_to_string(&path)?)?.filter(|_| !superseded) {
                 let delta: Vec<&str> = batch.schema_ref().fields().iter().map(|f| f.name().as_str()).filter(|name| name.ends_with("_ns")).collect();
-                let target = self.tables.join(table).join(format!("date={}.parquet", file.trim_end_matches(".jsonl")));
                 std::fs::create_dir_all(target.parent().context("table directory")?)?;
                 parquet::write(&target, &batch, &delta, &[])?;
             }
@@ -151,6 +158,12 @@ mod tests {
         journal.sync().unwrap();
         journal.close_days_before(DAY).unwrap();
         assert!(!dir.join("fills/1970-01-01.jsonl").exists());
+        // A crash kept that unlink but lost the checkpoint after it: the old checkpoint
+        // names a file that is gone. Redoing the tail must not replace the whole table.
+        let mut redo = Journal::open(&dir, &tables, BTreeMap::from([("fills/1970-01-01.jsonl".to_string(), 52)])).unwrap();
+        redo.append("fills", 0, r#"{"coin":"MNT","time_ns":8}"#).unwrap();
+        redo.sync().unwrap();
+        redo.close_days_before(DAY).unwrap();
         let (batches, _) = parquet::read(&tables.join("fills/date=1970-01-01.parquet")).unwrap();
         let batch = &batches[0];
         assert_eq!(batch.schema().fields().iter().map(|f| format!("{}:{}", f.name(), f.data_type())).collect::<Vec<_>>(),

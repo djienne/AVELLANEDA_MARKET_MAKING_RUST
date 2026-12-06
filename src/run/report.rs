@@ -4,9 +4,16 @@
 //! flat at 00:00, so daily P&L values are separate observations of the same rule.
 //! A cell is judged under the pessimistic queue at this PC's latency; the other scenarios
 //! show how much of the result is the execution assumption.
+//!
+//! Only the forward test can make a candidate: complete days since the grid was created,
+//! with a lower bound that allows for every coin x cell being tried at once (Bonferroni).
+//! Earlier days were known when the coins and cells were chosen; their bound is description.
+//! The page is read daily, which the bound does not allow for: a candidate is a reason to
+//! freeze the rule and confirm it on later days with one decision.
 use serde::{Deserialize, Serialize};
 
-use super::grid::{CoinState, Spec};
+use super::grid::{CoinState, Day, Spec};
+use super::screen::normal_isf;
 use crate::sim::account::Strategy;
 use crate::time::{format_iso, MINUTE};
 
@@ -35,9 +42,11 @@ pub struct Line {
     pub lower_daily: Option<f64>,
     pub upper_daily: Option<f64>,
     pub net_without_best_two: f64,
-    /// Complete days since the grid was created (the forward test), and their mean P&L.
+    /// Complete days since the grid was created (the forward test), their mean P&L and
+    /// its one-sided lower bound at 5 % over all coin x cell lines.
     pub forward_days: usize,
     pub forward_mean_daily: f64,
+    pub forward_lower_daily: Option<f64>,
     pub fees: f64,
     pub funding: f64,
     pub maker_share: f64,
@@ -46,46 +55,64 @@ pub struct Line {
     pub verdict: &'static str,
 }
 
-/// One-sided 95 % Student-t quantile (Cornish–Fisher expansion around the normal
-/// quantile; 0.008 low at 2 degrees of freedom, within 0.002 of the tables from 3).
-pub fn t95(df: usize) -> f64 {
-    let (z, v) = (1.644_853_626_951_472_2_f64, df as f64);
+/// Upper-tail Student-t quantile for tail probability `p` (Cornish–Fisher expansion
+/// around the normal quantile). At 5 %: 0.008 low at 2 degrees of freedom, within 0.002
+/// of the tables from 3. At the family-wide tail used for candidates (5 % over 66 lines)
+/// it is within 0.03 of the tables at 13 and 30 degrees of freedom.
+pub fn student(p: f64, df: usize) -> f64 {
+    let (z, v) = (normal_isf(p), df as f64);
     z + (z.powi(3) + z) / (4.0 * v) + (5.0 * z.powi(5) + 16.0 * z.powi(3) + 3.0 * z) / (96.0 * v * v)
         + (3.0 * z.powi(7) + 19.0 * z.powi(5) + 17.0 * z.powi(3) - 15.0 * z) / (384.0 * v.powi(3))
         + (79.0 * z.powi(9) + 776.0 * z.powi(7) + 1482.0 * z.powi(5) - 1920.0 * z.powi(3) - 945.0 * z) / (92_160.0 * v.powi(4))
 }
 
+/// Mean of daily values and the half-width of its one-sided bound at tail probability `p`.
+fn daily(values: &[f64], p: f64) -> (f64, Option<f64>) {
+    let n = values.len();
+    let mean = if n > 0 { values.iter().sum::<f64>() / n as f64 } else { 0.0 };
+    (mean, (n >= 3).then(|| student(p, n - 1) * (values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1) as f64 / n as f64).sqrt()))
+}
+
+/// Sum of the two best gains among the days' best round trips.
+fn best_two(days: &[&Day]) -> f64 {
+    let mut gains: Vec<f64> = days.iter().flat_map(|d| &d.best_trips).copied().filter(|pnl| *pnl > 0.0).collect();
+    gains.sort_by(|a, b| b.total_cmp(a));
+    gains.iter().take(2).sum()
+}
+
 pub fn lines(spec: &Spec, coins: &[CoinState]) -> Vec<Line> {
     let mut out = Vec::new();
     let created = crate::time::parse_day(&spec.created).unwrap_or(i64::MAX);
+    let family = (spec.coins.len() * spec.cells.len()).max(1) as f64;
     for state in coins {
         for (account, slot) in state.accounts.iter().zip(&state.slots) {
             let (cell, days) = (&spec.cells[slot.cell], slot.history.len());
-            let all = || slot.history.iter().chain([&slot.today]);
-            let (trips, fills, maker): (u32, u32, u32) = all().fold((0, 0, 0), |sum, d| (sum.0 + d.trips, sum.1 + d.fills, sum.2 + d.maker_fills));
-            let daily: Vec<f64> = slot.history.iter().map(|d| d.pnl).collect();
-            let mean = if days > 0 { daily.iter().sum::<f64>() / days as f64 } else { 0.0 };
-            let half = (days >= 3).then(|| {
-                let variance = daily.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (days - 1) as f64;
-                t95(days - 1) * (variance / days as f64).sqrt()
-            });
-            let net: f64 = all().map(|d| d.pnl).sum();
-            let (lower, without) = (half.map(|h| mean - h), net - slot.best_trips.iter().filter(|pnl| **pnl > 0.0).sum::<f64>());
-            let forward: Vec<f64> = slot.history.iter().filter(|d| d.day_ns >= created).map(|d| d.pnl).collect();
+            let all: Vec<&Day> = slot.history.iter().chain([&slot.today]).collect();
+            let (trips, fills, maker): (u32, u32, u32) = all.iter().fold((0, 0, 0), |sum, d| (sum.0 + d.trips, sum.1 + d.fills, sum.2 + d.maker_fills));
+            let (mean, half) = daily(&slot.history.iter().map(|d| d.pnl).collect::<Vec<_>>(), 0.05);
+            let net: f64 = all.iter().map(|d| d.pnl).sum();
             let trips_per_day = if days > 0 { slot.history.iter().map(|d| d.trips).sum::<u32>() as f64 / days as f64 } else { 0.0 };
+            // The forward test: complete days only, every input from those days.
+            let forward: Vec<&Day> = slot.history.iter().filter(|d| d.day_ns >= created).collect();
+            let (forward_mean, forward_half) = daily(&forward.iter().map(|d| d.pnl).collect::<Vec<_>>(), 0.05 / family);
+            let forward_lower = forward_half.map(|h| forward_mean - h);
+            let candidate = forward.len() >= MIN_DAYS && forward.iter().map(|d| d.trips).sum::<u32>() >= MIN_TRIPS
+                && forward_lower.is_some_and(|lower| lower > 0.0)
+                && forward.iter().map(|d| d.pnl).sum::<f64>() - best_two(&forward) > 0.0
+                && forward.iter().map(|d| d.observable_pnl).sum::<f64>() > 0.0;
             let verdict = if account.trial.stopped.is_some() { "stopped" }
                 else if days == 0 { "starting" }
                 else if trips_per_day < 1.0 { "abstains" }
-                else if days >= MIN_DAYS && trips >= MIN_TRIPS && lower.is_some_and(|l| l > 0.0) && without > 0.0 { "candidate" }
+                else if candidate { "candidate" }
                 else if half.is_some_and(|h| mean + h < 0.0) { "negative" }
                 else { "inconclusive" };
             out.push(Line {
                 coin: state.coin.clone(), cell: cell.name.clone(), scenario: spec.scenarios[slot.scenario].name.clone(),
                 gamma_usdc: match account.cfg.strategy { Strategy::Model(policy) if !account.paused => Some(policy.gamma_usdc), _ => None },
-                days, trips, trips_per_day, net, observable_net: all().map(|d| d.observable_pnl).sum(),
+                days, trips, trips_per_day, net, observable_net: all.iter().map(|d| d.observable_pnl).sum(),
                 bp_per_trip: if trips > 0 { net / f64::from(trips) / spec.stake * 1e4 } else { 0.0 },
-                mean_daily: mean, lower_daily: lower, upper_daily: half.map(|h| mean + h), net_without_best_two: without,
-                forward_days: forward.len(), forward_mean_daily: if forward.is_empty() { 0.0 } else { forward.iter().sum::<f64>() / forward.len() as f64 },
+                mean_daily: mean, lower_daily: half.map(|h| mean - h), upper_daily: half.map(|h| mean + h), net_without_best_two: net - best_two(&all),
+                forward_days: forward.len(), forward_mean_daily: forward_mean, forward_lower_daily: forward_lower,
                 fees: account.fees, funding: account.funding_paid, maker_share: if fills > 0 { f64::from(maker) / f64::from(fills) } else { 0.0 },
                 max_drawdown: account.max_drawdown, stopped: account.trial.stopped.clone(), verdict,
             });
@@ -173,33 +200,36 @@ pub fn text(spec: &Spec, coins: &[CoinState], status: &Status, now_ns: i64) -> S
                             number("a_step_bid"), number("a_step_ask"), number("k_tick_bid"), number("k_tick_ask"),
                             number("markout_touch_bid_bp"), number("markout_touch_ask_bp"), number("rmse_bid"), number("rmse_ask"), number("rho_gamma2"));
         }
-        out += &format!("  {:12} {:>8} {:>5} {:>8} {:>8} {:>9} {:>9} {:>9} {:>14} {:>6}  {:12} | net USDC by scenario: {}\n", "cell", "gamma", "days", "trips/d",
-                        "bp/trip", "USDC/day", "low 95%", "no top 2", "forward/day (n)", "maker", "verdict", scenarios.join("  "));
+        out += &format!("  {:12} {:>8} {:>5} {:>8} {:>8} {:>9} {:>9} {:>9} {:>14} {:>9} {:>6}  {:12} | net USDC by scenario: {}\n", "cell", "gamma", "days", "trips/d",
+                        "bp/trip", "USDC/day", "low 95%", "no top 2", "forward/day (n)", "fwd low", "maker", "verdict", scenarios.join("  "));
         for cell in &spec.cells {
             let of = |scenario: &str| all.iter().find(|l| l.coin == state.coin && l.cell == cell.name && l.scenario == scenario);
             let Some(line) = of(judge) else { continue };
-            out += &format!("  {:12} {:>8} {:>5} {:>8.1} {:>8.1} {:>9} {:>9} {:>9} {:>14} {:>5.0}%  {:12} | {}\n", line.cell,
+            out += &format!("  {:12} {:>8} {:>5} {:>8.1} {:>8.1} {:>9} {:>9} {:>9} {:>14} {:>9} {:>5.0}%  {:12} | {}\n", line.cell,
                             line.gamma_usdc.map_or("paused".into(), |g| format!("{g:.3}")), line.days, line.trips_per_day, line.bp_per_trip, signed(line.mean_daily),
                             line.lower_daily.map_or("-".into(), signed), signed(line.net_without_best_two),
-                            format!("{} ({})", signed(line.forward_mean_daily), line.forward_days), line.maker_share * 100.0, line.verdict,
+                            format!("{} ({})", signed(line.forward_mean_daily), line.forward_days), line.forward_lower_daily.map_or("-".into(), signed),
+                            line.maker_share * 100.0, line.verdict,
                             scenarios.iter().map(|s| of(s).map_or("-".into(), |l| format!("{:>+width$.2}", l.net, width = s.len()))).collect::<Vec<_>>().join("  "));
         }
     }
-    out += &format!("\nJudged under {judge}. USDC/day and its lower bound use complete UTC days (accounts are flat at 00:00);\n\
-                     days an account was stopped or had no gamma are not counted. forward/day: days since the grid was created only.\n\
-                     candidate = {MIN_DAYS}+ days, {MIN_TRIPS}+ round trips, lower bound above 0 and still positive without its two best trips.\n\
-                     abstains = under one round trip a day. A candidate is a reason to freeze a rule and confirm it on later days, not to trade.\n");
+    out += &format!("\nJudged under {judge}. USDC/day and low 95% describe every complete UTC day (accounts are flat at 00:00);\n\
+                     days an account was stopped or had no gamma are not counted. forward/day and fwd low use only days since the grid was\n\
+                     created; fwd low is a one-sided bound at 5 % over all {} coin x cell lines together.\n\
+                     candidate = on forward days alone: {MIN_DAYS}+ days, {MIN_TRIPS}+ round trips, fwd low above 0, positive without the two best\n\
+                     trips and on the trips no capture gap touched. It is a reason to freeze the rule and confirm it on later days, not to trade.\n\
+                     abstains = under one round trip a day.\n", spec.coins.len() * spec.cells.len());
     out
 }
 
 pub fn csv(spec: &Spec, coins: &[CoinState]) -> String {
     let number = |value: Option<f64>| value.map_or(String::new(), |v| v.to_string());
     let mut out = "coin,cell,scenario,gamma_usdc,days,trips,trips_per_day,net,observable_net,bp_per_trip,mean_daily,lower_daily,upper_daily,\
-                   net_without_best_two,forward_days,forward_mean_daily,fees,funding,maker_share,max_drawdown,stopped,verdict\n".to_string();
+                   net_without_best_two,forward_days,forward_mean_daily,forward_lower_daily,fees,funding,maker_share,max_drawdown,stopped,verdict\n".to_string();
     for l in lines(spec, coins) {
-        out += &format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", l.coin, l.cell, l.scenario, number(l.gamma_usdc), l.days, l.trips,
+        out += &format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", l.coin, l.cell, l.scenario, number(l.gamma_usdc), l.days, l.trips,
                         l.trips_per_day, l.net, l.observable_net, l.bp_per_trip, l.mean_daily, number(l.lower_daily), number(l.upper_daily),
-                        l.net_without_best_two, l.forward_days, l.forward_mean_daily, l.fees, l.funding, l.maker_share, l.max_drawdown,
+                        l.net_without_best_two, l.forward_days, l.forward_mean_daily, number(l.forward_lower_daily), l.fees, l.funding, l.maker_share, l.max_drawdown,
                         l.stopped.unwrap_or_default(), l.verdict);
     }
     out
@@ -220,9 +250,13 @@ mod tests {
     #[test]
     fn student_quantiles_match_the_tables() {
         for (df, table) in [(3, 2.353), (5, 2.015), (13, 1.771), (30, 1.697), (1000, 1.646)] {
-            assert!((t95(df) - table).abs() < 0.002, "{df}: {} vs {table}", t95(df));
+            assert!((student(0.05, df) - table).abs() < 0.002, "{df}: {} vs {table}", student(0.05, df));
         }
-        assert!((t95(2) - 2.920).abs() < 0.01, "{}", t95(2));
+        assert!((student(0.05, 2) - 2.920).abs() < 0.01, "{}", student(0.05, 2));
+        // The family-wide tail, 5 % over 66 lines (p = 0.00076): interpolating the tables
+        // between p = 0.001 and 0.0005 gives 4.00 at 13 degrees of freedom and 3.49 at 30.
+        let far = 0.05 / 66.0;
+        assert!((student(far, 13) - 4.00).abs() < 0.03 && (student(far, 30) - 3.49).abs() < 0.03, "{} {}", student(far, 13), student(far, 30));
     }
 
     #[test]

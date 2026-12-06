@@ -193,20 +193,28 @@ impl Hub {
     }
 
     /// Receipt time before which every row of every stream is published, judged from one
-    /// busy stream of `coin`. The hub seals a write-ahead log about once a minute and
-    /// publishes it whole, one part per stream, named by the log's start time, before it
-    /// touches the next log. So once a part of log n+1 is visible, log n is complete.
-    /// `None`: the newest hour holds no uncompacted part (nothing is being written).
+    /// busy stream of `coin`: the start of its second-newest write-ahead-log part.
+    /// The hub seals a log about once a minute, names its parts by the log's start time and
+    /// publishes a log's streams together, one log after another. So once a part of log
+    /// n+1 is visible, log n is complete for every stream; and rows received before log n
+    /// began are in log n-1 or earlier unless the writer ran more than a minute behind.
+    /// (The newest part's own start is not enough: its sibling streams may still be on
+    /// their way, and a busy writer puts rows received just before a rotation in the new log.)
+    /// `None`: fewer than two uncompacted parts in the two newest hours, so nothing is being written.
     pub fn watermark(&self, coin: &str, stream: &str) -> Result<Option<i64>> {
-        let mut newest = None;
+        let mut starts = Vec::new();
         for root in &self.roots {
             let base = root.join("events").join(coin_key(coin)).join(stream);
-            let Some(date) = list(&base).unwrap_or_default().into_iter().max() else { continue };
-            let Some(hour) = list(&date)?.into_iter().max() else { continue };
-            let stems = list(&hour)?.into_iter().filter_map(|p| name(&p)?.split_once('-')?.0.parse::<i64>().ok());
-            newest = newest.max(stems.max());
+            let mut hours = Vec::new();
+            for date in list(&base).unwrap_or_default().into_iter().rev().take(2) {
+                hours.extend(list(&date)?);
+            }
+            for hour in hours.iter().rev().take(2) {
+                starts.extend(list(hour)?.into_iter().filter_map(|p| name(&p)?.split_once('-')?.0.parse::<i64>().ok()));
+            }
         }
-        Ok(newest)
+        starts.sort_unstable();
+        Ok(starts.len().checked_sub(2).map(|second_newest| starts[second_newest]))
     }
 
     /// Calls `visit` once per distinct event, in file order.
@@ -289,8 +297,9 @@ impl Hub {
     }
 
     /// Latest market definition published and received by `asof_ns`, looking back one day
-    /// (the last two hours first: the hub publishes it hourly).
-    pub fn market(&self, coin: &str, asof_ns: i64) -> Result<Market> {
+    /// (the last two hours first: the hub publishes it hourly). `None`: the archive holds
+    /// none, which is a fact about the data; an error is a failed read, worth a retry.
+    pub fn market_known(&self, coin: &str, asof_ns: i64) -> Result<Option<Market>> {
         let mut best: Option<Market> = None;
         for lookback in [2 * HOUR, DAY] {
             self.for_each(coin, "metadata", (asof_ns - lookback) / 1_000_000, asof_ns / 1_000_000, |row| {
@@ -306,7 +315,11 @@ impl Hub {
                 break;
             }
         }
-        best.context("No market metadata known at the requested cutoff")
+        Ok(best)
+    }
+
+    pub fn market(&self, coin: &str, asof_ns: i64) -> Result<Market> {
+        self.market_known(coin, asof_ns)?.context("No market metadata known at the requested cutoff")
     }
 }
 
@@ -373,6 +386,25 @@ mod tests {
         assert_eq!(listed(60_000).len(), 3, "the first part ended exactly at the start");
         assert_eq!(listed(90_000), ["120000000000-a.parquet", "60000000000-a.parquet", "compact-1.parquet"]);
         assert_eq!(listed(10 * 60_000), ["120000000000-a.parquet", "compact-1.parquet"], "the last part may still receive rows");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The follower may read up to the start of the second-newest part, also across an hour.
+    #[test]
+    fn watermark_is_the_second_newest_part() {
+        let root = std::env::temp_dir().join(format!("avmm-watermark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let stream = root.join("events/X/l2_fast/1970-01-01");
+        let hub = Hub::new(vec![root.clone()]);
+        let touch = |hour: &str, file: &str| { std::fs::create_dir_all(stream.join(hour)).unwrap(); std::fs::write(stream.join(hour).join(file), b"").unwrap(); };
+        touch("00", "compact-1.parquet");
+        assert_eq!(hub.watermark("X", "l2_fast").unwrap(), None, "a compacted hour alone: nothing is being written");
+        touch("01", "100-a.parquet");
+        assert_eq!(hub.watermark("X", "l2_fast").unwrap(), None, "one part: its log may still be publishing");
+        touch("01", "160-a.parquet");
+        assert_eq!(hub.watermark("X", "l2_fast").unwrap(), Some(100));
+        touch("02", "220-a.parquet");
+        assert_eq!(hub.watermark("X", "l2_fast").unwrap(), Some(160), "the second-newest part is in the hour before");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

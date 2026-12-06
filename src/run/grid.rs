@@ -139,7 +139,7 @@ impl Spec {
         // FNV-1a of the account's name: each account draws its own latencies, reproducibly.
         let seed = format!("{coin}/{}/{}", cell.name, scenario.name).bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
         Config { strategy: Strategy::Model(policy), variant: cell.markout_seconds.map_or(0, |h| horizons.iter().position(|x| *x == h).unwrap_or(0)),
-                 latency: scenario.latency, queue: scenario.queue, post_only: true,
+                 latency: scenario.latency, queue: scenario.queue, post_only: true, book_fills: true,
                  post_only_exits: true, keep_unchanged: cell.keep_unchanged, trial_days: None, seed }
     }
 }
@@ -155,6 +155,9 @@ pub struct Day {
     pub observable_trips: u32,
     pub fills: u32,
     pub maker_fills: u32,
+    /// The day's two best round trips: an edge should survive without its best trips.
+    #[serde(default)]
+    pub best_trips: Vec<f64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -163,8 +166,6 @@ pub struct Slot {
     pub scenario: usize,
     pub today: Day,
     pub history: Vec<Day>,
-    /// The two best round trips so far: an edge should survive without them.
-    pub best_trips: Vec<f64>,
 }
 
 /// Everything of one coin that survives a restart.
@@ -239,8 +240,8 @@ impl Window {
 pub struct CoinRun {
     pub state: CoinState,
     window: Window,
-    /// The market definition known at the start of an hour, or why there is none.
-    market: Option<(i64, Result<crate::data::hub::Market, String>)>,
+    /// The market definition known at the start of an hour, if the archive had one.
+    market: Option<(i64, Option<crate::data::hub::Market>)>,
 }
 
 /// Realized daily volatility of log returns from one day of one-second mids (5-s returns
@@ -260,7 +261,7 @@ impl CoinRun {
             for (s, scenario) in spec.scenarios.iter().enumerate() {
                 state.accounts.push(Account::new(spec.config(coin, cell, scenario)));
                 state.slots.push(Slot { cell: c, scenario: s, today: Day { day_ns: floor_to(start_ns, DAY), ..Day::default() },
-                                        history: Vec::new(), best_trips: Vec::new() });
+                                        history: Vec::new() });
             }
         }
         Self::resume(state)
@@ -299,7 +300,8 @@ impl CoinRun {
     }
 
     /// Refits whose publication falls in `[from, to)`: one schedule per markout horizon.
-    fn refit(&mut self, hub: &Hub, spec: &Spec, from: i64, to: i64, lines: &mut Lines) -> (Vec<Schedule>, Vec<i64>) {
+    /// A failed archive read is an error, before anything is recorded, so the span is retried.
+    fn refit(&mut self, hub: &Hub, spec: &Spec, from: i64, to: i64, lines: &mut Lines) -> Result<(Vec<Schedule>, Vec<i64>)> {
         let (horizons, state) = (spec.horizons(), &mut self.state);
         let mut schedules: Vec<Schedule> = vec![Vec::new(); horizons.len()];
         let mut published = Vec::new();
@@ -309,13 +311,13 @@ impl CoinRun {
             // an hour instead of one a refit, and the same answer however spans are cut.
             let hour = floor_to(cutoff, HOUR);
             if self.market.as_ref().is_none_or(|(known, _)| *known != hour) {
-                self.market = Some((hour, hub.market(&state.coin, hour).map_err(|e| format!("{e:#}"))));
+                self.market = Some((hour, hub.market_known(&state.coin, hour)?));
             }
             let estimates = match &self.market.as_ref().expect("set above").1 {
-                Ok(market) => estimate_variants(&state.market.pair, &Inputs { tops: &self.window.tops, trades: &self.window.trades,
-                                                                              contexts: &self.window.contexts, market },
-                                                cutoff, spec.stake, true, &horizons),
-                Err(reason) => Err(anyhow::anyhow!("{reason}")),
+                Some(market) => estimate_variants(&state.market.pair, &Inputs { tops: &self.window.tops, trades: &self.window.trades,
+                                                                                contexts: &self.window.contexts, market },
+                                                  cutoff, spec.stake, true, &horizons),
+                None => Err(anyhow::anyhow!("No market metadata known at the start of the hour")),
             };
             published.push(cutoff + PUBLISH_DELAY);
             for (v, horizon) in horizons.iter().enumerate() {
@@ -346,7 +348,7 @@ impl CoinRun {
                 schedules[v].push(estimate.ok().map(|p| Arc::new(Params { timestamp: cutoff + PUBLISH_DELAY, ..p.clone() })));
             }
         }
-        (schedules, published)
+        Ok((schedules, published))
     }
 
     /// Advance the coin's accounts to `target_ns`. Every archive row received before
@@ -365,14 +367,15 @@ impl CoinRun {
     }
 
     /// One span of at most 15 minutes. Reading the archive is the only step that can fail,
-    /// and it comes first.
+    /// and it comes before the market or any account moves. (A span holds at most one
+    /// refit, so a failed read there has recorded nothing of it.)
     fn span(&mut self, hub: &Hub, store: &ObsStore, spec: &Spec, end: i64, published_ns: i64, lines: &mut Lines) -> Result<()> {
         let cursor = self.state.cursor_ns;
         self.window.ensure(hub, &self.state.coin, end + LATE, published_ns, cursor - TAIL)?;
         if self.state.sigma_day_ns != floor_to(cursor, DAY) {
             self.new_day(hub, store, spec, floor_to(cursor, DAY), lines);
         }
-        let (schedules, published) = self.refit(hub, spec, cursor, end, lines);
+        let (schedules, published) = self.refit(hub, spec, cursor, end, lines)?;
         let (state, window) = (&mut self.state, &self.window);
         let recent = window.trades.partition_point(|t| t.received_ns < cursor - TAIL);
         let span = Span { start_ns: cursor, end_ns: end, seed: state.market.physical.is_none(), terminal: end % DAY == 0,
@@ -398,9 +401,9 @@ impl CoinRun {
                     slot.today.observable_pnl += cycle.pnl;
                     slot.today.observable_trips += 1;
                 }
-                slot.best_trips.push(cycle.pnl);
-                slot.best_trips.sort_by(|a, b| b.total_cmp(a));
-                slot.best_trips.truncate(2);
+                slot.today.best_trips.push(cycle.pnl);
+                slot.today.best_trips.sort_by(|a, b| b.total_cmp(a));
+                slot.today.best_trips.truncate(2);
                 lines.push(("cycles", json!({"coin": coin, "cell": cell, "scenario": scenario, "entry_ns": cycle.entry_ns, "exit_ns": cycle.exit_ns,
                                              "pnl": cycle.pnl, "observable": cycle.observable}).to_string()));
             }
@@ -408,7 +411,7 @@ impl CoinRun {
                 lines.push(("equity", json!({"coin": coin, "cell": cell, "scenario": scenario, "time_ns": end, "cash": account.cash,
                     "liquidation_pnl": account.liquidation_pnl, "quantity": account.quantity, "fees": account.fees, "funding": account.funding_paid,
                     "max_drawdown": account.max_drawdown, "placed": account.placed, "cancelled": account.cancelled, "rejected": account.rejected,
-                    "gaps": account.gap_events,
+                    "gaps": account.gap_events, "swept": account.swept,
                     "stopped": account.trial.stopped}).to_string()));
             }
             if end % DAY == 0 {
@@ -454,7 +457,15 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
     let partial = path.with_extension("tmp");
     std::fs::write(&partial, text)?;
     std::fs::File::open(&partial)?.sync_all()?;
-    std::fs::rename(&partial, path).with_context(|| path.display().to_string())
+    std::fs::rename(&partial, path).with_context(|| path.display().to_string())?;
+    sync_directory(path);
+    Ok(())
+}
+
+/// Make a rename or a new file in `path`'s directory durable. Best effort: not every
+/// file system (a Windows bind mount) lets a directory be synced.
+pub fn sync_directory(path: &Path) {
+    let _ = path.parent().and_then(|parent| std::fs::File::open(parent).ok()).map(|directory| directory.sync_all());
 }
 
 impl Grid {
@@ -531,8 +542,9 @@ impl Grid {
 /// How far `coin` may advance now: everything received before the hub's publication
 /// watermark is on disk, and observations may be up to `LATE` late.
 pub fn live_target(hub: &Hub, coin: &str, now_ns: i64) -> Result<(i64, i64)> {
-    // No part being written: the hub is down or the coin is silent. Stay well behind.
-    let published = hub.watermark(coin, "l2_fast")?.map_or(now_ns - 5 * MINUTE, |start| start - SECOND).min(now_ns);
+    // Nothing being written (the hub is down, or the coin left it): only what is hours old
+    // is taken as final. Ceiling: assumes the hub's writer is never three hours behind.
+    let published = hub.watermark(coin, "l2_fast")?.unwrap_or(now_ns - 3 * HOUR).min(now_ns);
     Ok((floor_to(published - LATE, SECOND), published))
 }
 
