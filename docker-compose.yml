@@ -47,7 +47,8 @@ services:
     deploy:
       resources:
         limits:
-          memory: 1G  # measured 463 MB while backfilling six coins; following live needs less
+          cpus: '0.1'  # set by the workspace's cpu_limits.bat, not by hand
+          memory: 1G  # measured 400 MB following six coins, up to 860 MB in a 12-thread backfill
 
   avmm-screen:
     <<: *app
@@ -67,4 +68,5 @@ services:
     deploy:
       resources:
         limits:
+          cpus: '0.1'
           memory: 1G
