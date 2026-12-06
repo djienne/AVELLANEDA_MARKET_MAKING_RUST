@@ -78,6 +78,9 @@ enum Command {
         /// A coin this many minutes behind the hub, and not catching up, is unhealthy.
         #[arg(long, default_value_t = 15)]
         max_lag_minutes: i64,
+        /// Coins advanced in parallel; default one per core.
+        #[arg(long)]
+        jobs: Option<usize>,
     },
     /// Print the grid's report.
     Report {
@@ -125,7 +128,8 @@ fn main() -> Result<()> {
             save("summary.txt", text.clone())?;
             print!("{text}");
         }
-        Command::Follow { dir, coins, from, spec, until, max_lag_minutes } => {
+        Command::Follow { dir, coins, from, spec, until, max_lag_minutes, jobs } => {
+            rayon::ThreadPoolBuilder::new().num_threads(jobs.unwrap_or(0)).build_global()?;
             let spec = match (spec, coins.is_empty(), from) {
                 (Some(path), ..) => Some(serde_json::from_str(&std::fs::read_to_string(&path).with_context(|| path.display().to_string())?)?),
                 (None, false, Some(from)) => Some(Spec::default_grid(coins, &from)),

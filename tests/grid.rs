@@ -93,6 +93,7 @@ fn follower_equals_backtest_and_days_are_independent() {
     }
     assert_eq!(state(&b), state_a, "the follower's state differs from the backtest's");
     assert!(ledger_a[2].len() == 4 && !ledger_a[3].is_empty(), "two refits x two markout horizons, and equity rows, were compared");
+    assert_eq!(a.spec.created, b.spec.created);
 
     // Day 2 against a run that starts on day 2. The first minutes may differ (a re-entry
     // lock or a parameter set carried over midnight); fixed-latency accounts then agree.

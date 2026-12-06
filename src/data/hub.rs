@@ -154,7 +154,10 @@ impl Hub {
     }
 
     /// Parquet files in the hour partitions that overlap `[start_ms, end_ms]`, in time order.
-    /// Same rule as `hl_reader.files`: rows are not filtered, only whole hour directories.
+    /// Same rule as `hl_reader.files`: rows are not filtered, only whole hour directories,
+    /// except that in an hour still made of write-ahead-log parts (named by the log's start
+    /// time) a part is left out when the next one starts before `start_ms`: all its rows
+    /// were received earlier. A follower then reads one new part a minute, not the hour.
     pub fn files(&self, coin: &str, stream: &str, start_ms: i64, end_ms: i64) -> Result<Vec<PathBuf>> {
         let mut found = Vec::new();
         for root in &self.roots {
@@ -174,7 +177,13 @@ impl Hub {
                     if hour_ms + 3_600_000 < start_ms || hour_ms > end_ms {
                         continue;
                     }
-                    found.extend(list(&hour_dir)?.into_iter().filter(|p| p.extension().is_some_and(|e| e == "parquet")));
+                    let files: Vec<PathBuf> = list(&hour_dir)?.into_iter().filter(|p| p.extension().is_some_and(|e| e == "parquet")).collect();
+                    let started = |p: &PathBuf| name(p)?.split_once('-')?.0.parse::<i64>().ok();
+                    let mut starts: Vec<i64> = files.iter().filter_map(started).collect();
+                    starts.sort_unstable();
+                    found.extend(files.into_iter().filter(|p| started(p).is_none_or(|start| {
+                        starts.get(starts.partition_point(|s| *s <= start)).is_none_or(|next| *next > start_ms * 1_000_000)
+                    })));
                 }
             }
         }
@@ -342,6 +351,27 @@ mod tests {
         assert_eq!(coin_key("@232"), "@232");
         assert_eq!(coin_key("xyz:SP500"), "xyz%3ASP500");
         assert_eq!(coin_key("PURR/USDC"), "PURR%2FUSDC");
+    }
+
+    /// Parts wholly received before the requested start are skipped; a compacted hour is not.
+    #[test]
+    fn finished_parts_before_the_start_are_skipped() {
+        let root = std::env::temp_dir().join(format!("avmm-hub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hour = root.join("events/X/l2_fast/1970-01-01/00");
+        std::fs::create_dir_all(&hour).unwrap();
+        let minute = 60_000_000_000i64;
+        for file in [format!("{}-a.parquet", 0), format!("{minute}-a.parquet"), format!("{}-a.parquet", 2 * minute), "compact-1.parquet".into()] {
+            std::fs::write(hour.join(file), b"").unwrap();
+        }
+        let listed = |start_ms: i64| -> Vec<String> {
+            Hub::new(vec![root.clone()]).files("X", "l2_fast", start_ms, 3_600_000).unwrap().iter().map(|p| name(p).unwrap().to_string()).collect()
+        };
+        assert_eq!(listed(0).len(), 4);
+        assert_eq!(listed(60_000).len(), 3, "the first part ended exactly at the start");
+        assert_eq!(listed(90_000), ["120000000000-a.parquet", "60000000000-a.parquet", "compact-1.parquet"]);
+        assert_eq!(listed(10 * 60_000), ["120000000000-a.parquet", "compact-1.parquet"], "the last part may still receive rows");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

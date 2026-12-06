@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::grid::Grid;
 use crate::sim::account::Strategy;
-use crate::time::{format_iso, DAY, MINUTE};
+use crate::time::{format_iso, MINUTE};
 
 /// The scenario a cell is judged under.
 pub const JUDGE: &str = "pessimistic_windows";
@@ -35,6 +35,9 @@ pub struct Line {
     pub lower_daily: Option<f64>,
     pub upper_daily: Option<f64>,
     pub net_without_best_two: f64,
+    /// Complete days since the grid was created (the forward test), and their mean P&L.
+    pub forward_days: usize,
+    pub forward_mean_daily: f64,
     pub fees: f64,
     pub funding: f64,
     pub maker_share: f64,
@@ -44,15 +47,17 @@ pub struct Line {
 }
 
 /// One-sided 95 % Student-t quantile (Cornish–Fisher expansion around the normal
-/// quantile; within 0.003 of the tables from 3 degrees of freedom).
+/// quantile; 0.008 low at 2 degrees of freedom, within 0.002 of the tables from 3).
 pub fn t95(df: usize) -> f64 {
     let (z, v) = (1.644_853_626_951_472_2_f64, df as f64);
     z + (z.powi(3) + z) / (4.0 * v) + (5.0 * z.powi(5) + 16.0 * z.powi(3) + 3.0 * z) / (96.0 * v * v)
         + (3.0 * z.powi(7) + 19.0 * z.powi(5) + 17.0 * z.powi(3) - 15.0 * z) / (384.0 * v.powi(3))
+        + (79.0 * z.powi(9) + 776.0 * z.powi(7) + 1482.0 * z.powi(5) - 1920.0 * z.powi(3) - 945.0 * z) / (92_160.0 * v.powi(4))
 }
 
 pub fn lines(grid: &Grid) -> Vec<Line> {
     let mut out = Vec::new();
+    let created = crate::time::parse_day(&grid.spec.created).unwrap_or(i64::MAX);
     for run in &grid.coins {
         for (account, slot) in run.state.accounts.iter().zip(&run.state.slots) {
             let (cell, days) = (&grid.spec.cells[slot.cell], slot.history.len());
@@ -65,7 +70,8 @@ pub fn lines(grid: &Grid) -> Vec<Line> {
                 t95(days - 1) * (variance / days as f64).sqrt()
             });
             let net: f64 = all().map(|d| d.pnl).sum();
-            let (lower, without) = (half.map(|h| mean - h), net - slot.best_trips.iter().sum::<f64>());
+            let (lower, without) = (half.map(|h| mean - h), net - slot.best_trips.iter().filter(|pnl| **pnl > 0.0).sum::<f64>());
+            let forward: Vec<f64> = slot.history.iter().filter(|d| d.day_ns >= created).map(|d| d.pnl).collect();
             let trips_per_day = if days > 0 { slot.history.iter().map(|d| d.trips).sum::<u32>() as f64 / days as f64 } else { 0.0 };
             let verdict = if account.trial.stopped.is_some() { "stopped" }
                 else if days == 0 { "starting" }
@@ -79,6 +85,7 @@ pub fn lines(grid: &Grid) -> Vec<Line> {
                 days, trips, trips_per_day, net, observable_net: all().map(|d| d.observable_pnl).sum(),
                 bp_per_trip: if trips > 0 { net / f64::from(trips) / grid.spec.stake * 1e4 } else { 0.0 },
                 mean_daily: mean, lower_daily: lower, upper_daily: half.map(|h| mean + h), net_without_best_two: without,
+                forward_days: forward.len(), forward_mean_daily: if forward.is_empty() { 0.0 } else { forward.iter().sum::<f64>() / forward.len() as f64 },
                 fees: account.fees, funding: account.funding_paid, maker_share: if fills > 0 { f64::from(maker) / f64::from(fills) } else { 0.0 },
                 max_drawdown: account.max_drawdown, stopped: account.trial.stopped.clone(), verdict,
             });
@@ -147,8 +154,8 @@ pub fn text(grid: &Grid, status: &Status, now_ns: i64) -> String {
     let judge = if scenarios.contains(&JUDGE) { JUDGE } else { scenarios[0] };
     let problems = status.problems_at(now_ns);
     let mut out = format!("Avellaneda-Stoikov dry-run grid, paper only     {}\n", format_iso(now_ns));
-    out += &format!("{} coins x {} cells x {} scenarios, {} USDC per account, since {}\n\n", grid.spec.coins.len(), grid.spec.cells.len(),
-                    scenarios.len(), grid.spec.stake, grid.spec.start);
+    out += &format!("{} coins x {} cells x {} scenarios, {} USDC per account, since {}; forward test since {}\n\n", grid.spec.coins.len(),
+                    grid.spec.cells.len(), scenarios.len(), grid.spec.stake, grid.spec.start, grid.spec.created);
     out += &format!("HEALTH: {}\n", if problems.is_empty() { "ok".to_string() } else { format!("{} PROBLEM(S)", problems.len()) });
     for problem in &problems {
         out += &format!("  ! {problem}\n");
@@ -158,8 +165,7 @@ pub fn text(grid: &Grid, status: &Status, now_ns: i64) -> String {
     }
     for run in &grid.coins {
         let state = &run.state;
-        out += &format!("\n{}   through {}   {} complete days   {} of {} events late\n", state.coin, format_iso(state.cursor_ns),
-                        (state.cursor_ns - crate::time::parse_day(&grid.spec.start).unwrap_or(state.cursor_ns)) / DAY, state.late, state.events);
+        out += &format!("\n{}   through {}   {} of {} events late\n", state.coin, format_iso(state.cursor_ns), state.late, state.events);
         if let Some(refit) = state.refits.first().and_then(Option::as_ref).filter(|r| r["valid"] == true) {
             let number = |key: &str| refit[key].as_f64().unwrap_or(f64::NAN);
             out += &format!("  scale: sigma {:.2} %/day (7-day reference {}), tick {:.2} bp, fills per 15 s at the touch {:.2} bid / {:.2} ask, decay per tick {:.3} / {:.3},\n         \
@@ -168,18 +174,20 @@ pub fn text(grid: &Grid, status: &Status, now_ns: i64) -> String {
                             number("a_step_bid"), number("a_step_ask"), number("k_tick_bid"), number("k_tick_ask"),
                             number("markout_touch_bid_bp"), number("markout_touch_ask_bp"), number("rmse_bid"), number("rmse_ask"), number("rho_gamma2"));
         }
-        out += &format!("  {:12} {:>8} {:>8} {:>8} {:>9} {:>9} {:>9} {:>6}  {:12} | net USDC by scenario: {}\n", "cell", "gamma", "trips/d", "bp/trip",
-                        "USDC/day", "low 95%", "no top 2", "maker", "verdict", scenarios.join("  "));
+        out += &format!("  {:12} {:>8} {:>5} {:>8} {:>8} {:>9} {:>9} {:>9} {:>14} {:>6}  {:12} | net USDC by scenario: {}\n", "cell", "gamma", "days", "trips/d",
+                        "bp/trip", "USDC/day", "low 95%", "no top 2", "forward/day (n)", "maker", "verdict", scenarios.join("  "));
         for cell in &grid.spec.cells {
             let of = |scenario: &str| all.iter().find(|l| l.coin == state.coin && l.cell == cell.name && l.scenario == scenario);
             let Some(line) = of(judge) else { continue };
-            out += &format!("  {:12} {:>8} {:>8.1} {:>8.1} {:>9} {:>9} {:>9} {:>5.0}%  {:12} | {}\n", line.cell,
-                            line.gamma_usdc.map_or("paused".into(), |g| format!("{g:.3}")), line.trips_per_day, line.bp_per_trip, signed(line.mean_daily),
-                            line.lower_daily.map_or("-".into(), signed), signed(line.net_without_best_two), line.maker_share * 100.0, line.verdict,
+            out += &format!("  {:12} {:>8} {:>5} {:>8.1} {:>8.1} {:>9} {:>9} {:>9} {:>14} {:>5.0}%  {:12} | {}\n", line.cell,
+                            line.gamma_usdc.map_or("paused".into(), |g| format!("{g:.3}")), line.days, line.trips_per_day, line.bp_per_trip, signed(line.mean_daily),
+                            line.lower_daily.map_or("-".into(), signed), signed(line.net_without_best_two),
+                            format!("{} ({})", signed(line.forward_mean_daily), line.forward_days), line.maker_share * 100.0, line.verdict,
                             scenarios.iter().map(|s| of(s).map_or("-".into(), |l| format!("{:>+width$.2}", l.net, width = s.len()))).collect::<Vec<_>>().join("  "));
         }
     }
-    out += &format!("\nJudged under {judge}. USDC/day and its lower bound use complete UTC days (accounts are flat at 00:00).\n\
+    out += &format!("\nJudged under {judge}. USDC/day and its lower bound use complete UTC days (accounts are flat at 00:00);\n\
+                     days an account was stopped or had no gamma are not counted. forward/day: days since the grid was created only.\n\
                      candidate = {MIN_DAYS}+ days, {MIN_TRIPS}+ round trips, lower bound above 0 and still positive without its two best trips.\n\
                      abstains = under one round trip a day. A candidate is a reason to freeze a rule and confirm it on later days, not to trade.\n");
     out
@@ -188,11 +196,12 @@ pub fn text(grid: &Grid, status: &Status, now_ns: i64) -> String {
 pub fn csv(grid: &Grid) -> String {
     let number = |value: Option<f64>| value.map_or(String::new(), |v| v.to_string());
     let mut out = "coin,cell,scenario,gamma_usdc,days,trips,trips_per_day,net,observable_net,bp_per_trip,mean_daily,lower_daily,upper_daily,\
-                   net_without_best_two,fees,funding,maker_share,max_drawdown,stopped,verdict\n".to_string();
+                   net_without_best_two,forward_days,forward_mean_daily,fees,funding,maker_share,max_drawdown,stopped,verdict\n".to_string();
     for l in lines(grid) {
-        out += &format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", l.coin, l.cell, l.scenario, number(l.gamma_usdc), l.days, l.trips,
+        out += &format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", l.coin, l.cell, l.scenario, number(l.gamma_usdc), l.days, l.trips,
                         l.trips_per_day, l.net, l.observable_net, l.bp_per_trip, l.mean_daily, number(l.lower_daily), number(l.upper_daily),
-                        l.net_without_best_two, l.fees, l.funding, l.maker_share, l.max_drawdown, l.stopped.unwrap_or_default(), l.verdict);
+                        l.net_without_best_two, l.forward_days, l.forward_mean_daily, l.fees, l.funding, l.maker_share, l.max_drawdown,
+                        l.stopped.unwrap_or_default(), l.verdict);
     }
     out
 }
@@ -212,8 +221,9 @@ mod tests {
     #[test]
     fn student_quantiles_match_the_tables() {
         for (df, table) in [(3, 2.353), (5, 2.015), (13, 1.771), (30, 1.697), (1000, 1.646)] {
-            assert!((t95(df) - table).abs() < 0.003, "{df}: {} vs {table}", t95(df));
+            assert!((t95(df) - table).abs() < 0.002, "{df}: {} vs {table}", t95(df));
         }
+        assert!((t95(2) - 2.920).abs() < 0.01, "{}", t95(2));
     }
 
     #[test]

@@ -27,7 +27,7 @@ use crate::sim::account::{run, Account, Config, Latency, Queue, Strategy};
 use crate::sim::tape::{prepare, FundingSource, Market, Schedule, Span, LATE};
 use crate::store::journal::Journal;
 use crate::store::obs::ObsStore;
-use crate::time::{floor_to, DAY, HOUR, MINUTE, SECOND};
+use crate::time::{floor_to, format_iso, DAY, HOUR, MINUTE, SECOND};
 
 const REFIT: i64 = 15 * MINUTE;
 /// A refit becomes usable this long after its data cutoff.
@@ -79,6 +79,9 @@ pub struct Spec {
     pub coins: Vec<String>,
     /// First UTC day, `YYYY-MM-DD`.
     pub start: String,
+    /// UTC day the grid was created. Days from here on were unknown when its coins and
+    /// cells were chosen: they are the forward test, the earlier ones a backtest.
+    pub created: String,
     pub stake: f64,
     pub cells: Vec<Cell>,
     pub scenarios: Vec<Scenario>,
@@ -115,7 +118,7 @@ impl Spec {
         let queues = [("pessimistic", Queue::RiskAverse), ("central", Queue::PowerProb(2.0)), ("optimistic", Queue::FrontOfQueue)];
         let scenarios = queues.iter().flat_map(|(q, queue)| latencies.iter().map(move |(l, latency)|
             Scenario { name: format!("{q}_{l}"), queue: *queue, latency: *latency })).collect();
-        Self { coins, start: start.into(), stake: STAKE, cells, scenarios }
+        Self { coins, start: start.into(), created: format_iso(crate::time::now_ns())[..10].to_string(), stake: STAKE, cells, scenarios }
     }
 
     /// Distinct markout horizons; index 0 is always the 15-s reference.
@@ -412,7 +415,11 @@ impl CoinRun {
                     "stopped": account.trial.stopped}).to_string()));
             }
             if end % DAY == 0 {
-                slot.history.push(std::mem::replace(&mut slot.today, Day { day_ns: end, ..Day::default() }));
+                // A day an account could not trade (stopped earlier, or paused) is not an observation of its rule.
+                let day = std::mem::replace(&mut slot.today, Day { day_ns: end, ..Day::default() });
+                if day.fills > 0 || !(account.paused || account.trial.stopped.is_some()) {
+                    slot.history.push(day);
+                }
             }
         }
         self.window.trim(end);
@@ -452,7 +459,8 @@ impl Grid {
         let spec_path = dir.join("spec.json");
         let spec = if spec_path.is_file() {
             let existing: Spec = serde_json::from_str(&std::fs::read_to_string(&spec_path)?).context("spec.json")?;
-            anyhow::ensure!(spec.is_none_or(|wanted| wanted == existing), "{} holds a grid with another specification; use a new directory", dir.display());
+            anyhow::ensure!(spec.is_none_or(|wanted| Spec { created: existing.created.clone(), ..wanted } == existing),
+                            "{} holds a grid with another specification; use a new directory", dir.display());
             existing
         } else {
             let spec = spec.context("a new grid needs --coins and --from")?;
