@@ -171,7 +171,11 @@ keeps those days).
   book older than 2 s is stale.
 - Exposure during a capture gap forces an exit and marks the round trip unobservable. So
   does a print that reaches a resting order while the book is stale, and an order accepted
-  with no current book (whether it would have been rejected as post-only is unknown).
+  with no current book (whether it would have been rejected as post-only is unknown);
+  the Python replay has neither of these two rules, and the parity days do not meet them.
+  The mark falls on whatever the account holds when the gap is noticed, also an order
+  still on its way or one placed after a late print happened: it can label too many
+  round trips unobservable, not too few.
 - Funding is the asset context's rate just before the hour on its oracle price (it equals
   the settled rate in all 26 hours checked). The Python replay instead reports every hour
   as missing, because archived settlements are stamped a few milliseconds past the hour.
@@ -182,9 +186,9 @@ keeps those days).
 - The re-entry lock runs from the first decision after a round trip to the next boundary
   of the lock interval, as in the Python bot; the `no_lock` cell still skips one decision.
 - Two-sided: the bid and the ask leave in one request (one latency). A fill larger than
-  the position it meets closes that round trip and opens the next. A short is sized like
-  a long (the stake at the best bid), covered by buying into the asks, and receives the
-  funding a long pays.
+  the position it meets closes that round trip and opens the next, and is two rows in
+  `fills`, one for each. A short is sized like a long (the stake at the best bid), covered
+  by buying into the asks, and receives the funding a long pays.
 
 ## Known limits
 
@@ -212,7 +216,20 @@ keeps those days).
   two-sided); otherwise nothing is sent, also for a protective exit, until they do. The
   `equity` rows count such decisions (`undecided`): on the thinnest coin, PURR, 0.02 % of
   them flat/long and 0.07 % two-sided in a week. A marketable order that does not fully
-  execute rests at its limit until the next decision.
+  execute rests at its limit until the next decision. Likewise, while the stake buys
+  less than the venue's minimum at the current price the model quotes nothing, not even
+  an exit for a position it holds; the stop and the 30-minute limit still close it.
+- The model plans as a bot that runs on: it does not know that the evaluation closes
+  every position at 00:00 UTC, so in the last steps of a day it still weighs the funding
+  of an hour it will not hold through. It values re-entry after closing at the book from
+  the lock boundary that follows the decision, where the account waits for the one that
+  follows the next decision (a difference in one step of sixty, inherited from Python).
+- `keep_quote`, two-sided: when one of the two quotes changes, both are cancelled and the
+  unchanged one rejoins the back of its queue. That cell is understated under the queue
+  models (not under `optimistic`).
+- A position that could not be closed at midnight (no current book) closes on the next
+  day and its whole result, marked unobservable, is booked there, the creation day's
+  last one on the first forward day included.
 - An invalid archive row (an empty or crossed book) stops that coin until someone looks:
   the read fails closed, as the Python loader does. None occurred in 64 days of six coins
   or in the 98-coin screen.

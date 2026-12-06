@@ -212,8 +212,8 @@ pub struct Account {
     /// Fills from a book that came through a resting order (see `Config::book_fills`).
     #[serde(default)]
     pub swept: u64,
-    /// Decisions the policy could not make on a current book and valid parameters: the
-    /// visible depth cannot hold one position, or the forecast does not reach.
+    /// Decisions that could not be made on a current book and valid parameters, protective
+    /// exits included: the visible depth cannot hold the position, or the forecast does not reach.
     #[serde(default)]
     pub undecided: u64,
 }
@@ -257,6 +257,12 @@ fn requeue(order: &mut Order, queue: Queue, book: &Book) {
     (order.level, order.printed) = (size, 0.0);
 }
 
+fn repeats(plans: &[Plan], quotes: &[Order]) -> bool {
+    plans.len() == quotes.len() && plans.iter().all(|(buy, price, _, passive)| {
+        *passive && quotes.iter().any(|order| order.passive && order.buy == *buy && (order.price - price).abs() < 1e-12)
+    })
+}
+
 impl Account {
     pub fn new(cfg: Config) -> Self {
         Self { cfg, cash: 0.0, quantity: 0.0, fees: 0.0, funding_paid: 0.0, quotes: Vec::new(), pending: Vec::new(),
@@ -290,7 +296,10 @@ impl Account {
         }).round() as i64
     }
 
-    /// A capture problem while exposed: the order and the open cycle can no longer be trusted.
+    /// A capture problem while exposed: the orders and the open cycle can no longer be trusted.
+    /// As in the Python replay this marks whatever the account holds now, also an order still
+    /// on its way and exposure that began after a late print happened. It can only label
+    /// too many round trips unobservable and force too many exits, never too few.
     fn capture_gap(&mut self, reason: &str) {
         if self.quantity == 0.0 && self.quotes.is_empty() {
             return;
@@ -433,9 +442,12 @@ impl Account {
         }
         let (Some(book), Some(params)) = (fresh(m.received.as_ref(), at), params) else { return Vec::new() };
         // Closing the position: sell a long, buy back a short.
-        let close = |price: f64| (self.quantity < 0.0, price, self.quantity.abs(), false);
+        let (short, size) = (self.quantity < 0.0, self.quantity.abs());
+        let close = move |price: f64| (short, price, size, false);
         if self.quantity != 0.0 && protective {
-            return close_out(book, self.quantity, params.market.taker_fee).map(|(_, price)| close(price)).into_iter().collect();
+            let exit = close_out(book, self.quantity, params.market.taker_fee);
+            self.undecided += u64::from(exit.is_err());
+            return exit.map(|(_, price)| close(price)).into_iter().collect();
         }
         let remaining = self.first_fill.map_or(HORIZON as f64, |first| HORIZON as f64 - (at - first) as f64 / 1e9);
         let Ok(quotes) = (match self.cfg.strategy {
@@ -568,11 +580,16 @@ impl Account {
         }
     }
 
-    /// The new decision repeats the resting orders, side for side and price for price.
+    /// The new decision repeats the resting quotes, side for side and price for price. An
+    /// order to close at the book is never a repeat: it must be sent, also when a quote (or
+    /// the rest of an earlier close) already rests at its limit price.
+    /// Sizes are not compared: a kept order has the size the stake gave at its own price.
+    /// Ceiling: when one quote of a two-sided pair changes, both are cancelled and the
+    /// unchanged one rejoins the back of its queue. That understates the two-sided
+    /// `keep_quote` cell under the queue models; to lift it, cancel by order id.
     fn unchanged(&mut self, at: i64, m: &Market) -> bool {
         let plans = self.plan(at, m);
-        plans.len() == self.quotes.len()
-            && plans.iter().all(|(buy, price, ..)| self.quotes.iter().any(|order| order.buy == *buy && (order.price - price).abs() < 1e-12))
+        repeats(&plans, &self.quotes)
     }
 
     /// A public print against our resting orders. It can only meet the one on its other side.
@@ -623,8 +640,8 @@ impl Account {
 /// accounts of one cell under different scenarios solve the same problem; if that gets
 /// too slow, share those decisions per instant, keyed by policy, variant, quantity and
 /// remaining time.
-/// Returns the tape's decision instants and how many of them had a current book: the
-/// share of the span the market was observed.
+/// Returns the tape's decision instants and at how many of them the latest book received
+/// was current, which is what a decision needs: the share of the span the market was observed.
 pub fn run(market: &mut Market, accounts: &mut [Account], tape: &Tape) -> (u32, u32) {
     let (start, size) = (&*market, accounts.len().div_ceil(rayon::current_num_threads()).max(1));
     accounts.par_chunks_mut(size).for_each(|group| {
@@ -641,7 +658,7 @@ pub fn run(market: &mut Market, accounts: &mut [Account], tape: &Tape) -> (u32, 
     for event in &tape.events {
         if matches!(event.kind, Kind::Loop) {
             instants += 1;
-            seen += u32::from(fresh(market.physical.as_ref(), event.at_ns).is_some());
+            seen += u32::from(fresh(market.received.as_ref(), event.at_ns).is_some());
         }
         market.apply(event, tape);
     }
@@ -722,6 +739,19 @@ mod tests {
         let mut unseen = resting(Config::reference(), true, 99.0, SECOND);
         unseen.handle(&print(20 * SECOND), &market, &tape);
         assert!(unseen.quotes[0].uncertain && unseen.errors.contains(BOOK_GAP));
+    }
+
+    /// A kept quote must be the same quote; an order to close at the book is always sent.
+    #[test]
+    fn only_a_repeated_quote_is_kept() {
+        let mut quotes = resting(Config::reference(), false, 101.0, 0).quotes;
+        assert!(repeats(&[(false, 101.0, 1.0, true)], &quotes));
+        assert!(!repeats(&[(false, 101.5, 1.0, true)], &quotes), "another price");
+        assert!(!repeats(&[(true, 101.0, 1.0, true)], &quotes), "the other side");
+        assert!(!repeats(&[(false, 101.0, 1.0, true), (true, 99.0, 1.0, true)], &quotes), "a second quote");
+        assert!(!repeats(&[(false, 101.0, 1.0, false)], &quotes), "closing at the book, though a quote rests at that price");
+        quotes[0].passive = false;
+        assert!(!repeats(&[(false, 101.0, 1.0, true)], &quotes), "the rest of an earlier close is not a quote");
     }
 
     /// Asks at or below a resting bid mean the bid was hit, print or no print: 0.4 came

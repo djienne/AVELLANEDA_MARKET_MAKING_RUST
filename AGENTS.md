@@ -57,7 +57,9 @@ For the services: `docker compose build`, `docker compose up -d`, then `docker c
   cells were chosen. The two grids are two families of hypotheses.
 - With `shorts` off the account and the recursion must stay the Python reference: the
   golden tests check it, and a rebuilt grid must equal the previous one fill for fill
-  unless a change says why not (`compare` the `fills` and `cycles` tables day by day).
+  unless a change says why not:
+  `docker compose -f compose.research.yml run --rm golden /golden/compare_grids.py /runtime/grid_try /runtime/grid`
+  compares the sorted rows of the `fills` and `cycles` tables day by day.
 - The pessimistic scenarios also fill a resting order when the book comes through it
   (`Config::book_fills`); the others, like the Python replay, fill from prints only. The
   first is a bound, the second leaves stale quotes unpunished: read both.

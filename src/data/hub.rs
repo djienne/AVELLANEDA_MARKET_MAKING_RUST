@@ -168,12 +168,13 @@ impl Hub {
     /// time) a part is left out when the next one starts before `start_ms`: all its rows
     /// were received earlier. A follower then reads one new part a minute, not the hour.
     pub fn files(&self, coin: &str, stream: &str, start_ms: i64, end_ms: i64) -> Result<Vec<PathBuf>> {
-        let (mut found, mut known) = (Vec::new(), HashSet::new());
+        let (mut found, mut known, mut present) = (Vec::new(), HashSet::new(), false);
         for root in &self.roots {
             let base = root.join("events").join(coin_key(coin)).join(stream);
             if !base.is_dir() {
                 continue;
             }
+            present = true;
             for date_dir in list(&base)? {
                 let Some(date) = name(&date_dir).and_then(|n| NaiveDate::parse_from_str(n, "%Y-%m-%d").ok()) else { continue };
                 let day_ms = date.and_hms_opt(0, 0, 0).context("midnight")?.and_utc().timestamp_millis();
@@ -199,6 +200,9 @@ impl Hub {
                 }
             }
         }
+        // Books and prints exist for every market the hub follows: without their directory
+        // the archive is not there, and reading it as a quiet market would be wrong.
+        ensure!(present || !matches!(stream, "l2_fast" | "trades"), "{coin}/{stream} is not in the archive (is it mounted?)");
         Ok(found)
     }
 

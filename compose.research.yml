@@ -5,6 +5,7 @@
 #   docker compose -f compose.research.yml run --rm dev test --release
 #   docker compose -f compose.research.yml run --rm dev run --release -- <avmm args>
 #   docker compose -f compose.research.yml run --rm golden /golden/gen_rules.py
+#   docker compose -f compose.research.yml run --rm golden /golden/compare_grids.py /runtime/grid_try /runtime/grid
 x-logging: &logging
   logging:
     driver: json-file
@@ -40,6 +41,7 @@ services:
       - ../HYPERLIQUID_DATA/data/hub:/freqtrade/central-data:ro
       - ../HYPERLIQUID_DATA/hub:/opt/hl-reader:ro
       - ./golden:/golden
+      - ./runtime:/runtime:ro
 
 volumes:
   avmm-target:
