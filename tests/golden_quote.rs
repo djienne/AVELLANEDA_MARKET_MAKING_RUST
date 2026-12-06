@@ -1,12 +1,12 @@
-//! The Rust policy reproduces Python's `quote_decision` on real books and Python-estimated
-//! parameters: same action and price, value to rounding. Variants strip or invert the
+//! The Rust policy without shorts reproduces Python's `quote_decision` on real books and
+//! Python-estimated parameters: same action and price, value to rounding. Variants strip or invert the
 //! markout and vary fee, risk, horizon, funding, inventory and holding time, so every
 //! action is exercised (real markout-aware parameters alone would mostly wait).
 use std::collections::HashMap;
 
 use avmm::calib::params::Params;
 use avmm::data::hub::{Book, Side, DEPTH};
-use avmm::model::quote::{quote_decision, Action, Policy};
+use avmm::model::quote::Policy;
 use avmm::model::two_sided::decide;
 use serde::Deserialize;
 
@@ -135,33 +135,30 @@ fn decisions_match_python() {
     let (mut seen, mut worst): (HashMap<String, usize>, f64) = (HashMap::new(), 0.0);
     for (number, case) in fixture.cases.iter().enumerate() {
         let (p, policy, book) = inputs(&fixture, &sets, case);
-        let got = quote_decision(&p, &policy, &book, case.now_ns, case.quantity, case.remaining);
-        // The two-sided policy without shorts is this policy: same quote, same value.
-        let one_sided = decide(&p, &policy, &book, case.now_ns, case.quantity, case.remaining, false);
+        let got = decide(&p, &policy, &book, case.now_ns, case.quantity, case.remaining, false);
         let want = &case.out;
         if let Some(error) = &want.error {
             assert_eq!(got.as_ref().err().map(|e| e.to_string()).as_deref(), Some(error.as_str()), "case {number}");
-            assert_eq!(one_sided.err().map(|e| e.to_string()).as_deref(), Some(error.as_str()), "case {number}: two-sided without shorts");
             *seen.entry("error".into()).or_default() += 1;
             continue;
         }
         let got = got.unwrap_or_else(|e| panic!("case {number}: {e:#}"));
-        let action = match got.action { Action::Wait => "wait", Action::Buy => "buy", Action::Sell => "sell", Action::Liquidate => "liquidate" };
-        assert_eq!((action, got.price, got.quantity, got.reason.as_str()),
+        // Python names one action; the policy returns what to rest in the book.
+        let (action, price) = match (got.bid, got.ask, got.liquidate) {
+            (None, None, None) => ("wait", None),
+            (Some(bid), None, None) => ("buy", Some(bid)),
+            (None, Some(ask), None) => ("sell", Some(ask)),
+            (None, None, Some(limit)) => ("liquidate", Some(limit)),
+            _ => panic!("case {number}: more than one order without shorts: {got:?}"),
+        };
+        // No quantity at all means the position would be under the venue's minimum.
+        let reason = if got.quantity == 0.0 { "minimum_size" } else { "model" };
+        assert_eq!((action, price, got.quantity, reason),
                    (want.action.as_deref().unwrap(), want.price, want.quantity.unwrap(), want.reason.as_deref().unwrap()), "case {number}");
         let (value, reference) = (got.value, want.value.unwrap());
         let error = (value - reference).abs() / reference.abs().max(1e-6);
         assert!(error < 1e-9, "case {number}: value {value} vs {reference}");
         worst = worst.max(error);
-        let quotes = one_sided.unwrap_or_else(|e| panic!("case {number}, two-sided without shorts: {e:#}"));
-        let same = match got.action {
-            Action::Wait => (None, None, None),
-            Action::Buy => (got.price, None, None),
-            Action::Sell => (None, got.price, None),
-            Action::Liquidate => (None, None, got.price),
-        };
-        assert_eq!((quotes.bid, quotes.ask, quotes.liquidate), same, "case {number}: two-sided without shorts");
-        assert!((quotes.value - value).abs() <= 1e-9 * value.abs().max(1e-6), "case {number}: two-sided without shorts values {} vs {value}", quotes.value);
         *seen.entry(action.into()).or_default() += 1;
     }
     println!("{} cases, actions {seen:?}, worst relative value error {worst:.1e}", fixture.cases.len());

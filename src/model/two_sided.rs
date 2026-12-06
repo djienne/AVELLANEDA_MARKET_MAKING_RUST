@@ -1,8 +1,8 @@
-//! Two-sided inventory policy: the account is flat, long one position or short one.
-//! (What the Freqtrade bot could not do: quote both sides at once, and hold a short.)
-//!
-//! It extends the flat/long recursion of `quote.rs` with a short state and, when flat, a
-//! bid and an ask chosen together:
+//! The quoting policy: every 15 s the account is flat, long one position or, if it may
+//! be, short one. Backward dynamic programming over the planning horizon chooses what to
+//! rest in the book: when flat a bid and (with shorts) an ask, chosen together; when
+//! holding, one quote against the position, nothing, or closing it at the visible book.
+//! (Quoting both sides and holding a short are what the Freqtrade bot could not do.)
 //!
 //! ```text
 //! flat[i]  = flat[i+1] + max over bid b, ask a (either may be absent) of  B(b) + A(a) + p_b p_a C
@@ -14,12 +14,14 @@
 //! short[i] = its mirror: cover at the asks, wait, or one bid; a short receives the funding a long pays
 //! ```
 //!
-//! Symbols, units and the lock are those of `quote.rs`. Fills on the two sides within a
-//! step are taken as independent. A flat account with two quotes is charged the sum of
-//! the two one-sided risk terms; that ignores that it is flat again once both have filled
-//! (second order in the fill probabilities, and on the cautious side).
-//! With `shorts` off there is no ask entry and no short state: the recursion is then the
-//! flat/long one, and is checked against it on the reference decisions.
+//! `p`, `occ`, fill value and `risk` are defined in `quote.rs`; `unlock` is the first step
+//! after the re-entry lock that follows a round trip; funding is charged at the hour.
+//! Fills on the two sides within a step are taken as independent. A flat account with two
+//! quotes is charged the sum of the two one-sided risk terms; that ignores that it is flat
+//! again once both have filled (second order in the fill probabilities, on the cautious side).
+//! Without shorts there is no ask entry and no short state: the flat/long policy of
+//! `quote_model.py`, whose arithmetic the flat step then follows term by term (the
+//! reference decisions agree to rounding).
 use anyhow::{bail, Result};
 
 use super::quote::{arrival, candidates, interp, liquidation, step_variance, target_size, validate_book, Policy};
@@ -366,8 +368,9 @@ mod tests {
         }
 
         /// The model's value by its definition: every action, and for a flat account the
-        /// four outcomes of a step (neither fills, one, the other, both).
-        fn brute(&self, i: usize, state: i32) -> f64 {
+        /// four outcomes of a step (neither fills, one, the other, both). Without `shorts`
+        /// a flat account has no ask.
+        fn brute(&self, i: usize, state: i32, shorts: bool) -> f64 {
             let (n, step) = (self.variance.len(), STEP as f64);
             if i == n {
                 return match state { 0 => 0.0, 1 => -self.long_cost, _ => -self.short_cost };
@@ -380,10 +383,11 @@ mod tests {
             let bids = || std::iter::once(none).chain((0..self.pb.len()).map(|k| (self.pb[k], self.ob[k], self.bid_value[k])));
             let asks = || std::iter::once(none).chain((0..self.pa.len()).map(|k| (self.pa[k], self.oa[k], self.ask_value[k])));
             if state == 0 {
-                let (stay, long, short, round_trip) = (self.brute(i + 1, 0), self.brute(i + 1, 1), self.brute(i + 1, -1), self.brute(unlock(next), 0));
+                let (stay, long, round_trip) = (self.brute(i + 1, 0, shorts), self.brute(i + 1, 1, shorts), self.brute(unlock(next), 0, shorts));
+                let short = if shorts { self.brute(i + 1, -1, shorts) } else { 0.0 };
                 let mut best = f64::NEG_INFINITY;
                 for (pb, ob, bv) in bids() {
-                    for (pa, oa, av) in asks() {
+                    for (pa, oa, av) in asks().take(if shorts { usize::MAX } else { 1 }) {
                         best = best.max((1.0 - pb) * (1.0 - pa) * stay + pb * (1.0 - pa) * (bv + long) + pa * (1.0 - pb) * (av + short)
                                         + pb * pa * (bv + av + round_trip) - risk * ((1.0 - ob) + (1.0 - oa)) - funding * (pb - pa));
                     }
@@ -391,8 +395,8 @@ mod tests {
                 return best;
             }
             let (sign, cost) = if state > 0 { (1.0, self.long_cost) } else { (-1.0, self.short_cost) };
-            let (keep, closed) = (self.brute(i + 1, state), self.brute(unlock(next), 0));
-            let mut best = -cost + self.brute(unlock(now), 0);
+            let (keep, closed) = (self.brute(i + 1, state, shorts), self.brute(unlock(next), 0, shorts));
+            let mut best = -cost + self.brute(unlock(now), 0, shorts);
             for (p, o, value) in if state > 0 { asks().collect::<Vec<_>>() } else { bids().collect::<Vec<_>>() } {
                 best = best.max(p * (value + closed) + (1.0 - p) * keep - risk * o - sign * funding * (1.0 - p));
             }
@@ -407,10 +411,11 @@ mod tests {
         let mut draw = Draw(11);
         for case in 0..60 {
             let setup = Setup::random(&mut draw, 5);
-            for (held, state) in [(None, 0), (Some((1.0, usize::MAX)), 1), (Some((-1.0, usize::MAX)), -1)] {
-                let (_, value) = solve(&setup.problem(true, held));
-                let want = setup.brute(0, state);
-                assert!((value - want).abs() < 1e-12, "case {case}, state {state}: {value} vs {want}");
+            for (held, state, shorts) in [(None, 0, true), (Some((1.0, usize::MAX)), 1, true), (Some((-1.0, usize::MAX)), -1, true),
+                                          (None, 0, false), (Some((1.0, usize::MAX)), 1, false)] {
+                let (_, value) = solve(&setup.problem(shorts, held));
+                let want = setup.brute(0, state, shorts);
+                assert!((value - want).abs() < 1e-12, "case {case}, state {state}, shorts {shorts}: {value} vs {want}");
             }
         }
     }
