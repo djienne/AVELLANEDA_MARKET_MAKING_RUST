@@ -9,7 +9,7 @@ use avmm::calib::params::Params;
 use avmm::data::hub::{Book, Ctx, Funding, Hub, Trade};
 use avmm::model::quote::Policy;
 use avmm::sim::account::{run, Account, Config, Latency, Queue, Strategy};
-use avmm::sim::tape::{prepare, FundingSource, Market, Span, Tape};
+use avmm::sim::tape::{prepare, FundingSource, Market, Span, Tape, LATE};
 use avmm::time::{parse_iso, SECOND};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -205,10 +205,10 @@ fn grid_tape_reproduces_the_reference_ledger() {
         println!("{name}: {} fills, reference {}, {} identical in order; cash {:.6} vs {:.6}", got.fills.len(), want.fills.len(), same, got.cash, want.cash);
         ledger_closes(&got, name);
         assert_eq!(got.fills.len(), want.fills.len(), "{name}");
-        // Late rows (received more than 2 s after the venue's time), books and prints.
+        // Late rows (received more than `LATE` after the venue's time), books and prints.
         let late: Vec<i64> = data.books.iter().map(|b| (b.exchange_ms.unwrap_or(0) * 1_000_000, b.received_ns))
             .chain(data.trades.iter().map(|t| (t.exchange_ms * 1_000_000, t.received_ns)))
-            .filter(|(event, received)| received - event > 2 * SECOND).map(|(_, received)| received).collect();
+            .filter(|(event, received)| received - event > LATE).map(|(_, received)| received).collect();
         for (a, b) in want.fills.iter().zip(&got.fills).filter(|(a, b)| a != b) {
             let near = late.iter().filter(|at| (*at - b.time_ns).abs() < 60 * SECOND).count();
             println!("  differs: reference {a:?}

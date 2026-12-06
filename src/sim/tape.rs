@@ -89,7 +89,11 @@ pub struct Span<'a> {
 /// An observation received more than this after its exchange time takes effect at its
 /// receipt instead. A follower that waits this long past a span's end has therefore seen
 /// everything the span contains, and builds the same tape as a later batch run.
-pub const LATE: i64 = 2 * SECOND;
+/// 30 s, because the wait costs nothing and a short one is not rare: on bad days 2-5 % of
+/// prints arrive more than 2 s after they traded (the feed lags), but under 0.05 % more
+/// than 30 s after. What is still late then is a reconnect, a real hole in the capture.
+/// At 2 s a fifth of all round trips met a "late" print and were forced out.
+pub const LATE: i64 = 30 * SECOND;
 
 /// Market state shared by every account of one coin.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -244,11 +248,12 @@ mod tests {
     #[test]
     fn tape_of_a_span_equals_its_pieces() {
         let ms = 1_000_000;
-        // On time, received in the next piece, late (takes effect at receipt), and clock-rejected.
-        let books = [book(10_000, 10_100 * ms), book(29_900, 30_050 * ms), book(31_000, 40_000 * ms), book(50_000, 45_000 * ms),
-                     book(59_999, 60_001 * ms), book(30_500, 61_000 * ms)];
-        let trades = [Trade { exchange_ms: 29_950, received_ns: 30_010 * ms, buy: true, px: 100.0, sz: 1.0, tid: 1 },
-                      Trade { exchange_ms: 20_000, received_ns: 44_000 * ms, buy: false, px: 100.0, sz: 2.0, tid: 2 }];
+        // On time; received in the next piece; slow but within `LATE` (acts when it happened,
+        // seen 25 s later, in the next piece); late (acts at receipt); stamped in the future.
+        let books = [book(10_000, 10_100 * ms), book(99_900, 100_050 * ms), book(95_000, 120_000 * ms), book(101_000, 140_000 * ms),
+                     book(150_000, 145_000 * ms), book(199_999, 200_001 * ms), book(100_500, 261_000 * ms)];
+        let trade = |exchange_ms: i64, received_ms: i64, tid: u64| Trade { exchange_ms, received_ns: received_ms * ms, buy: true, px: 100.0, sz: 1.0, tid };
+        let trades = [trade(99_950, 100_010, 1), trade(110_000, 135_000, 2), trade(60_000, 144_000, 3)];
         let span = |start: i64, end: i64, previous| Span { start_ns: start * SECOND, end_ns: end * SECOND, seed: false, terminal: false,
                                                            funding: FundingSource::Context(&[]), previous_book_ns: previous, reference: false };
         let events = |tape: &Tape| tape.events.iter().map(|e| (e.at_ns, match e.kind {
@@ -256,24 +261,26 @@ mod tests {
             Kind::ReceivedBook(index) => format!("received {:?}", tape.books[index as usize].exchange_ms),
             other => format!("{other:?}"),
         })).collect::<Vec<_>>();
-        let whole = events(&prepare(&books, &trades, vec![], &[], &span(0, 90, None)));
+        let whole = events(&prepare(&books, &trades, vec![], &[], &span(0, 300, None)));
         let mut pieces = Vec::new();
         let mut previous = None;
-        for (start, end) in [(0, 30), (30, 60), (60, 90)] {
+        for (start, end) in [(0, 100), (100, 200), (200, 300)] {
             let tape = prepare(&books, &trades, vec![], &[], &span(start, end, previous));
             previous = tape.events.iter().rev().find_map(|e| match e.kind { Kind::Book { index, .. } => tape.books[index as usize].exchange_ms, _ => None })
                 .map(|ms| ms * 1_000_000).or(previous);
             pieces.extend(events(&tape));
         }
         assert_eq!(whole, pieces);
+        let at = |ms_time: i64, prefix: &str| whole.iter().any(|(at, kind)| *at == ms_time * ms && kind.starts_with(prefix));
+        // The slow book is the venue's book when it happened and ours when it arrived; the slow print acts when it traded.
+        assert!(at(95_000, "book Some(95000)") && at(120_000, "received Some(95000)") && at(110_000, "Trade"));
         // The late book acts when received; the late print too; the future-stamped book is rejected.
-        assert!(whole.contains(&(40_000 * ms, "book Some(31000) gap true".into())));
-        assert!(whole.iter().any(|(at, kind)| *at == 44_000 * ms && kind.starts_with("Trade")));
-        assert!(whole.iter().any(|(at, kind)| *at == 45_000 * ms && kind.starts_with("UncertainClock")));
-        assert!(!whole.iter().any(|(_, kind)| kind.contains("Some(50000)")));
+        assert!(whole.contains(&(140_000 * ms, "book Some(101000) gap true".into())));
+        assert!(at(144_000, "Trade") && at(145_000, "UncertainClock"));
+        assert!(!whole.iter().any(|(_, kind)| kind.contains("Some(150000)")));
         // A late book older than the one in force is seen (received) but never becomes the venue's book.
-        assert!(whole.contains(&(61_000 * ms, "received Some(30500)".into())));
-        assert!(!whole.iter().any(|(_, kind)| kind.starts_with("book Some(30500)")));
+        assert!(whole.contains(&(261_000 * ms, "received Some(100500)".into())));
+        assert!(!whole.iter().any(|(_, kind)| kind.starts_with("book Some(100500)")));
     }
 
     /// Funding as the venue charges it: the rate and oracle price of the last context

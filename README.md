@@ -18,9 +18,9 @@ live by itself: it produces evidence for a person to decide on.
 
 ## What runs
 
-**`avmm_grid`** advances simulated accounts through the hub archive, two to three minutes
-behind the market (it reads only what the hub has certainly finished publishing), and
-resumes from its checkpoint after a restart. An account is one
+**`avmm_grid`** advances simulated accounts through the hub archive, about three minutes
+behind the market (it reads only what the hub has certainly finished publishing, and
+waits 30 s more for stragglers), and resumes from its checkpoint after a restart. An account is one
 parameter cell under one execution scenario on one coin, with 50 USDC.
 
 - Cells vary one thing around the reference policy (gamma 2, 30-min planning horizon,
@@ -143,10 +143,12 @@ keeps those days).
   fills, 19 followed by such a print). The `fills` table marks them (`book`).
 - A decision sees only books already received; an order takes effect one latency later;
   a cancelled order stays exposed until its cancellation does.
-- A row received more than 2 s after its exchange time takes effect at its receipt and is
-  counted late. A late print fills nothing (books since then already show what it took)
-  and makes the exposure uncertain. An exchange time more than 1 s ahead of receipt is
-  rejected and makes the next 15 s uncertain. A book older than 2 s is stale.
+- Venue-side events (prints, the book an order rests in) take effect at their exchange
+  time; decisions see a book only once it was received. A row received more than 30 s
+  after its exchange time (a reconnect, in practice) takes effect at its receipt and is
+  counted late; a late print fills nothing and makes the exposure uncertain. An exchange
+  time more than 1 s ahead of receipt is rejected and makes the next 15 s uncertain. A
+  book older than 2 s is stale.
 - Exposure during a capture gap forces an exit and marks the round trip unobservable.
 - Funding is the asset context's rate just before the hour on its oracle price (it equals
   the settled rate in all 26 hours checked). The Python replay instead reports every hour
@@ -170,7 +172,7 @@ keeps those days).
   request per 10 s; cancels have a higher cap) is not simulated. A 50-USDC account that
   requotes every 15 s would exhaust the budget within days, but one placement per 15 s
   stays inside the throttled rate. `equity` rows carry `placed` and `cancelled` counts.
-- A row received late (the hub lagged 20-60 s on some early-October days; the report
-  counts them) marks exposure uncertain and forces an exit, so those days measure less.
+- Exposure across a hole in the capture (no fresh book for 2 s, or a row more than 30 s
+  late) forces an exit and is not counted as observed; the report counts late rows.
 - Not built: a live hub WebSocket feed (the follower reads the archive), two-sided
   inventory, bootstrap intervals for A and k.
