@@ -1,9 +1,9 @@
 # Avellaneda–Stoikov market maker for Hyperliquid perps, in Rust (paper only)
 
-A screener, a backtest and two dry-run grids for the constrained Avellaneda–Stoikov policy
+A screener, a backtest and a dry-run grid for the constrained Avellaneda–Stoikov policy
 of the sibling Python project (`../AVELLANEDA_MARKET_MAKING_FREQTRADE`): the flat/long
-policy that bot runs, and a two-sided one (a bid and an ask, long or short one position)
-that Freqtrade cannot run.
+policy that bot runs, ported exactly, and its two-sided extension (a bid and an ask, long
+or short one position) that Freqtrade cannot run. The grid runs the two-sided policy.
 
 It holds no keys, sends no orders and opens no exchange connection. Its only input is the
 public-data archive written by `../HYPERLIQUID_DATA` (mounted read-only). It never goes
@@ -13,14 +13,14 @@ live by itself: it produces evidence for a person to decide on.
 |---|---|
 | Folder | `AVELLANEDA_MARKET_MAKING_RUST` |
 | Compose project | `avellaneda-rust` (`docker-compose.yml`) |
-| Containers | `avmm_grid` (dry-run grid, flat/long), `avmm_grid2` (the same grid, two-sided), `avmm_screen` (daily re-screen) |
+| Containers | `avmm_grid2` (dry-run grid, two-sided), `avmm_screen` (daily re-screen) |
 | Image | `avellaneda_market_making_rust:local`, built from `Dockerfile` |
 | Binary | `avmm` (`calibrate`, `screen`, `follow`, `report`, `health`) |
-| Ports | none; the reports are files, `runtime/grid/report/index.html` and `runtime/grid2/report/index.html` |
+| Ports | none; the report is a file, `runtime/grid2/report/index.html` |
 
 ## What runs
 
-**`avmm_grid`** advances simulated accounts through the hub archive, about three minutes
+**`avmm_grid2`** advances simulated accounts through the hub archive, about three minutes
 behind the market (it reads only what the hub has certainly finished publishing, and
 waits 30 s more for stragglers), and resumes from its checkpoint after a restart. An account is one
 parameter cell under one execution scenario on one coin, with 50 USDC.
@@ -48,11 +48,11 @@ parameter cell under one execution scenario on one coin, with 50 USDC.
 - Parameters (A, k, markout, volatility) are refitted every 15 minutes from the previous
   24 hours and used 15 s after their cutoff.
 
-**`avmm_grid2`** is the same grid (coins, cells, scenarios, rules) with the two-sided
-policy. A flat account rests a bid and an ask, chosen together; it is then long or short
-one position, never more, and manages a short as it manages a long, mirrored. Each cell
-pairs with its flat/long twin in `avmm_grid`. The two grids are two families of
-hypotheses, each with its own bound.
+The policy is two-sided: a flat account rests a bid and an ask, chosen together; it is
+then long or short one position, never more, and manages a short as it manages a long,
+mirrored. A flat/long grid with the same coins, cells and scenarios (`avmm_grid`,
+`runtime/grid`) ran until 2026-12-07 and was then removed: only the two-sided grid is
+followed. Its ledger stays as the reference of the identity check (AGENTS.md).
 
 **`avmm_screen`** runs once a day: it ranks every perp in the archive by the fee-net value
 of a maker fill at fixed distances (selection days, then a holdout it never chose on),
@@ -65,9 +65,8 @@ caches each coin's new day of observations (`runtime/obs`, which outlives the hu
 docker compose build            # also runs the unit checks
 docker compose up -d
 docker compose ps               # each service reports healthy / unhealthy
-docker compose exec avmm-grid avmm report --dir /data/grid
 docker compose exec avmm-grid2 avmm report --dir /data/grid2
-docker compose logs -f avmm-grid
+docker compose logs -f avmm-grid2
 ```
 
 Health is more than liveness: `avmm health` fails when the heartbeat stops, when a coin
@@ -88,13 +87,13 @@ directory.
 ## Where things are
 
 ```
-runtime/grid/spec.json            cells, scenarios, coins, start day, creation day
-runtime/grid/state.json           checkpoint: market state and every account
-runtime/grid/status.json          health
-runtime/grid/report/index.html    the report (reloads itself); summary.csv has every account
-runtime/grid/journal/<table>/<day>.jsonl          the open day, fsynced before each checkpoint
-runtime/grid/tables/<table>/date=<day>.parquet    closed days
-runtime/grid2/...                 the two-sided grid, same layout
+runtime/grid2/spec.json           cells, scenarios, coins, start day, creation day
+runtime/grid2/state.json          checkpoint: market state and every account
+runtime/grid2/status.json         health
+runtime/grid2/report/index.html   the report (reloads itself); summary.csv has every account
+runtime/grid2/journal/<table>/<day>.jsonl         the open day, fsynced before each checkpoint
+runtime/grid2/tables/<table>/date=<day>.parquet   closed days
+runtime/grid/...                  the removed flat/long grid, same layout (closed days to 2026-12-06)
 runtime/screen/latest/            summary.txt, markets.json, errors.json, status.json
 runtime/obs/                      per coin-day: one-second mids and trades (Parquet)
 preserved/events/...              archive hours of the grid coins, hub layout
@@ -108,7 +107,7 @@ delta-encoded timestamps; they read directly:
 ```sql
 -- DuckDB
 select coin, cell, scenario, count(*) trips, sum(pnl) usdc
-from 'runtime/grid/tables/cycles/*.parquet' group by all order by usdc desc;
+from 'runtime/grid2/tables/cycles/*.parquet' group by all order by usdc desc;
 ```
 
 Days after the grid's creation day were unknown when its coins and cells were chosen.

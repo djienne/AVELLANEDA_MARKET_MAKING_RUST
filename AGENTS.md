@@ -9,8 +9,9 @@ has the identity table, commands, file layout and what each check establishes.
 - No keys, no signing code, no order or exchange connection in this repository. Its only
   input is the hub archive (`../HYPERLIQUID_DATA/data/hub`, read-only). Do not add a
   direct Hyperliquid feed or a second tick writer.
-- One writer per grid directory. `avmm_grid` owns `runtime/grid` and `avmm_grid2` owns
-  `runtime/grid2`; a second `follow` on either is refused by a file lock. `report` and `health` only read. For experiments use another
+- One writer per grid directory. `avmm_grid2` owns `runtime/grid2`; a second `follow` on
+  it is refused by a file lock. `runtime/grid` is the flat/long grid removed on 2026-12-07:
+  keep it, it is the identity check's reference, and do not restart it. `report` and `health` only read. For experiments use another
   `--dir`.
 - A grid's specification is frozen at creation (`spec.json`). Changing cells, coins or the
   start day means a new directory, never an edit: the ledger would mix two experiments.
@@ -54,7 +55,7 @@ For the services: `docker compose build`, `docker compose up -d`, then `docker c
 
 - Days after the grid's creation day are the forward test, and only they can make a
   `candidate`, under the judging scenario; earlier days were known when its coins and
-  cells were chosen. The two grids are two families of hypotheses.
+  cells were chosen. Only the two-sided grid is followed (user decision, 2026-12-07).
 - With `shorts` off the account and the recursion must stay the Python reference: the
   golden tests check it, and a rebuilt grid must equal the previous one fill for fill
   unless a change says why not:

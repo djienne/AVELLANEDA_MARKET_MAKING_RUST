@@ -1,16 +1,16 @@
-# The three long-running services (paper only: no keys, no orders, no exchange connection;
+# The two long-running services (paper only: no keys, no orders, no exchange connection;
 # their only input is the hub archive, mounted read-only).
 #
-#   avmm-grid    the dry-run grid: simulated accounts following the archive a few minutes
-#                behind, flat or long one position (the Python bot's policy)
-#   avmm-grid2   the same cells, coins and scenarios with the two-sided policy: quotes on
-#                both sides, long or short one position
+#   avmm-grid2   the dry-run grid: simulated accounts following the archive a few minutes
+#                behind with the two-sided policy, quotes on both sides, long or short one
+#                position. (The flat/long grid, avmm-grid, was removed on 2026-12-07; its
+#                ledger stays in runtime/grid as the reference of the identity check.)
 #   avmm-screen  once a day: re-screen every perp, cache the new day's observations, and
 #                mirror the grid coins' archive hours before the hub's 90-day retention
 #
 # Health: `docker ps` shows each as healthy/unhealthy (`avmm health` reads status.json:
 # heartbeat, lag behind the hub, failed coins). The same block heads each report page.
-# Results: runtime/grid/report/, runtime/grid2/report/, runtime/screen/latest/.
+# Results: runtime/grid2/report/, runtime/screen/latest/.
 #
 # A grid's coins and start day are fixed when it is first created; to change them,
 # point --dir at a new directory. CPU limits are set by the workspace's cpu_limits.bat.
@@ -33,26 +33,6 @@ x-app: &app
     options: {max-size: "10m", max-file: "3"}
 
 services:
-  avmm-grid:
-    <<: *app
-    container_name: avmm_grid
-    command: ["follow", "--dir", "/data/grid", "--coins", "PUMP,PURR,MNT,AERO,HYPE,PAXG", "--from", "2026-10-03"]
-    volumes:
-      - ./runtime:/data
-      - ./preserved:/preserved:ro
-      - ../HYPERLIQUID_DATA/data/hub:/hub:ro
-    healthcheck:
-      test: ["CMD", "avmm", "health", "--dir", "/data/grid"]
-      interval: 1m
-      timeout: 20s
-      retries: 3
-      start_period: 3m
-    deploy:
-      resources:
-        limits:
-          cpus: '0.1'  # set by the workspace's cpu_limits.bat, not by hand
-          memory: 1G  # measured 400 MB following six coins, up to 860 MB in a 12-thread backfill
-
   avmm-grid2:
     <<: *app
     container_name: avmm_grid2
@@ -71,7 +51,7 @@ services:
       resources:
         limits:
           cpus: '0.1'  # set by the workspace's cpu_limits.bat, not by hand
-          memory: 1G
+          memory: 1G  # measured 400 MB following six coins, up to 860 MB in a 12-thread backfill
 
   avmm-screen:
     <<: *app
