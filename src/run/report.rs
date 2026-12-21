@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::grid::{CoinState, Day, Spec};
 use super::screen::normal_isf;
-use crate::sim::account::Strategy;
+use crate::sim::account::{Strategy, INITIAL_EQUITY, TRIAL_DRAWDOWN};
 use crate::time::{format_iso, MINUTE};
 
 /// The scenario a cell is judged under.
@@ -195,8 +195,10 @@ pub fn text(spec: &Spec, coins: &[CoinState], status: &Status, now_ns: i64) -> S
     let judge = judge(spec);
     let problems = status.problems_at(now_ns);
     let mut out = format!("Avellaneda-Stoikov dry-run grid, paper only     {}\n", format_iso(now_ns));
-    out += &format!("{} coins x {} cells x {} scenarios, {} USDC per account, since {}; forward test from the day after {}\n\n", spec.coins.len(),
+    out += &format!("{} coins x {} cells x {} scenarios, {} USDC per position, since {}; forward test from the day after {}\n", spec.coins.len(),
                     spec.cells.len(), scenarios.len(), spec.stake, spec.start, spec.created);
+    let stop = spec.drawdown_fraction.map_or_else(|| format!("{TRIAL_DRAWDOWN} USDC"), |f| format!("{}%", f * 100.0));
+    out += &format!("Initial equity {INITIAL_EQUITY} USDC per account. Permanent stop at {stop} drawdown from peak equity.\n\n");
     out += &format!("HEALTH: {}\n", if problems.is_empty() { "ok".to_string() } else { format!("{} PROBLEM(S)", problems.len()) });
     for problem in &problems {
         out += &format!("  ! {problem}\n");

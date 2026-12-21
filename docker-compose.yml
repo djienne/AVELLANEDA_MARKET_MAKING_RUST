@@ -10,7 +10,8 @@
 #
 # Health: `docker ps` shows each as healthy/unhealthy (`avmm health` reads status.json:
 # heartbeat, lag behind the hub, failed coins). The same block heads each report page.
-# Results: runtime/grid2/report/, runtime/screen/latest/.
+# Results: runtime/grid2_dd30/report/, runtime/screen/latest/.
+# runtime/grid2 retains the original two-sided run with the fixed 10 USDC stop.
 #
 # A grid's coins and start day are fixed when it is first created; to change them,
 # point --dir at a new directory. CPU limits are set by the workspace's cpu_limits.bat.
@@ -36,13 +37,13 @@ services:
   avmm-grid2:
     <<: *app
     container_name: avmm_grid2
-    command: ["follow", "--dir", "/data/grid2", "--coins", "PUMP,PURR,MNT,AERO,HYPE,PAXG", "--from", "2026-10-03", "--shorts"]
+    command: ["follow", "--dir", "/data/grid2_dd30", "--coins", "PUMP,PURR,MNT,AERO,HYPE,PAXG", "--from", "2026-10-03", "--shorts"]
     volumes:
       - ./runtime:/data
       - ./preserved:/preserved:ro
       - ../HYPERLIQUID_DATA/data/hub:/hub:ro
     healthcheck:
-      test: ["CMD", "avmm", "health", "--dir", "/data/grid2"]
+      test: ["CMD", "avmm", "health", "--dir", "/data/grid2_dd30"]
       interval: 1m
       timeout: 20s
       retries: 3

@@ -21,7 +21,9 @@ use crate::time::{DAY, SECOND};
 
 /// Liquidate when the position is worth 1 % of its entry notional less than at entry.
 pub const POSITION_STOP: f64 = 0.01;
-/// The account stops for good after losing this much from its equity peak, USDC.
+/// Equity = this initial balance plus P&L if liquidated now, in USDC.
+pub const INITIAL_EQUITY: f64 = 1000.0;
+/// Fixed drawdown in USDC for the Python reference and older checkpoints.
 pub const TRIAL_DRAWDOWN: f64 = 10.0;
 const BOOK_GAP: &str = "Book gap during order/inventory exposure";
 
@@ -74,6 +76,8 @@ pub struct Config {
     pub keep_unchanged: bool,
     /// The trial ends after this many days; `None` runs until the drawdown stop.
     pub trial_days: Option<i64>,
+    /// Fraction of peak equity the account may lose. Absent = fixed reference stop.
+    pub drawdown_fraction: Option<f64>,
     pub seed: u64,
     /// The account may also be short one position: flat, it quotes both sides
     /// (`model::two_sided`). Off (the reference): flat or long only.
@@ -86,7 +90,7 @@ impl Config {
     pub fn reference() -> Self {
         Self { strategy: Strategy::Model(Policy::default()), variant: 0, latency: Latency::Fixed(1.0), queue: Queue::RiskAverse,
                post_only: true, post_only_exits: false, book_fills: false, keep_unchanged: false,
-               trial_days: Some(7), seed: 0, shorts: false }
+               trial_days: Some(7), drawdown_fraction: None, seed: 0, shorts: false }
     }
 }
 
@@ -123,7 +127,7 @@ pub struct Trial {
 }
 
 impl Trial {
-    fn update(&mut self, equity: Option<f64>, now_ns: i64, eligible: bool, days: Option<i64>) {
+    fn update(&mut self, equity: Option<f64>, now_ns: i64, eligible: bool, cfg: &Config) {
         let Some(equity) = equity.filter(|e| e.is_finite() && self.stopped.is_none()) else { return };
         let started = match self.started_ns {
             Some(started) => started,
@@ -132,9 +136,10 @@ impl Trial {
         };
         let peak = self.peak_equity.unwrap_or(equity).max(equity);
         (self.peak_equity, self.equity) = (Some(peak), Some(equity));
-        if peak - equity >= TRIAL_DRAWDOWN {
+        let limit = cfg.drawdown_fraction.map_or(TRIAL_DRAWDOWN, |fraction| peak * fraction);
+        if equity <= peak - limit {
             self.stopped = Some("trial_drawdown".into());
-        } else if days.is_some_and(|days| now_ns - started >= days * DAY) {
+        } else if cfg.trial_days.is_some_and(|days| now_ns - started >= days * DAY) {
             self.stopped = Some("trial_complete".into());
         }
     }
@@ -427,7 +432,7 @@ impl Account {
         let value = self.mark(at, m.received.as_ref(), m);
         let (params, accepted) = (self.params(m), m.calib[self.cfg.variant].1);
         let eligible = accepted && !self.paused && params.is_some_and(|p| validate(p, &m.pair, at, true).is_ok()) && at >= m.uncertain_until_ns;
-        self.trial.update(value.map(|v| 1000.0 + v), at, eligible, self.cfg.trial_days);
+        self.trial.update(value.map(|v| INITIAL_EQUITY + v), at, eligible, &self.cfg);
         if let Some(value) = value {
             self.observe(value);
         }
@@ -668,6 +673,26 @@ pub fn run(market: &mut Market, accounts: &mut [Account], tape: &Tape) -> (u32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawdown_follows_the_equity_peak_and_stays_stopped() {
+        let mut trial = Trial::default();
+        let cfg = Config { drawdown_fraction: Some(0.30), ..Config::reference() };
+        for (time, equity) in [1000.0, 990.0, 1200.0, 840.01].into_iter().enumerate() {
+            trial.update(Some(equity), time as i64 * SECOND, true, &cfg);
+            assert_eq!(trial.stopped, None);
+        }
+        trial.update(Some(840.0), 4 * SECOND, true, &cfg);
+        assert_eq!(trial.stopped.as_deref(), Some("trial_drawdown"));
+        trial.update(Some(1250.0), 5 * SECOND, true, &cfg);
+        assert_eq!(trial.peak_equity, Some(1200.0));
+        assert_eq!(trial.stopped.as_deref(), Some("trial_drawdown"));
+
+        let mut reference = Trial::default();
+        reference.update(Some(1000.0), 0, true, &Config::reference());
+        reference.update(Some(990.0), SECOND, true, &Config::reference());
+        assert_eq!(reference.stopped.as_deref(), Some("trial_drawdown"));
+    }
 
     /// Hyperliquid funding: position x oracle price x hourly rate, paid by longs when the
     /// rate is positive. 2 units at 100 USDC and +0.01 %/h cost 0.02 USDC.

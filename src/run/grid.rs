@@ -88,6 +88,8 @@ pub struct Spec {
     /// cells were chosen: they are the forward test, the earlier ones a backtest.
     pub created: String,
     pub stake: f64,
+    /// Permanent account stop as a fraction of peak equity. Older grids used 10 USDC.
+    pub drawdown_fraction: Option<f64>,
     pub cells: Vec<Cell>,
     pub scenarios: Vec<Scenario>,
 }
@@ -127,7 +129,8 @@ impl Spec {
         let queues = [("pessimistic", Queue::RiskAverse, true), ("central", Queue::PowerProb(2.0), false), ("optimistic", Queue::FrontOfQueue, false)];
         let scenarios = queues.iter().flat_map(|(q, queue, book_fills)| latencies.iter().map(move |(l, latency)|
             Scenario { name: format!("{q}_{l}"), queue: *queue, latency: *latency, book_fills: *book_fills })).collect();
-        Self { coins, start: start.into(), created: crate::time::format_day(crate::time::now_ns()), stake: STAKE, cells, scenarios }
+        Self { coins, start: start.into(), created: crate::time::format_day(crate::time::now_ns()), stake: STAKE,
+               drawdown_fraction: shorts.then_some(0.30), cells, scenarios }
     }
 
     /// Distinct markout horizons; index 0 is always the 15-s reference.
@@ -149,7 +152,8 @@ impl Spec {
         let seed = format!("{coin}/{}/{}", cell.name, scenario.name).bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
         Config { strategy: Strategy::Model(policy), variant: cell.markout_seconds.map_or(0, |h| horizons.iter().position(|x| *x == h).unwrap_or(0)),
                  latency: scenario.latency, queue: scenario.queue, post_only: true, book_fills: scenario.book_fills,
-                 post_only_exits: true, keep_unchanged: cell.keep_unchanged, trial_days: None, seed, shorts: cell.shorts }
+                 post_only_exits: true, keep_unchanged: cell.keep_unchanged, trial_days: None,
+                 drawdown_fraction: self.drawdown_fraction, seed, shorts: cell.shorts }
     }
 }
 
@@ -511,6 +515,10 @@ impl Grid {
             existing
         } else {
             let spec = spec.context("a new grid needs --coins and --from")?;
+            if let Some(fraction) = spec.drawdown_fraction {
+                anyhow::ensure!(fraction > 0.0 && fraction < 1.0, "drawdown_fraction must be between 0 and 1, exclusive");
+                anyhow::ensure!(spec.cells.iter().all(|cell| cell.shorts), "flat/long cells require the fixed reference stop");
+            }
             // Accounts are named coin/cell/scenario; a name used twice would write two ledgers under one.
             for names in [spec.coins.clone(), spec.cells.iter().map(|c| c.name.clone()).collect(), spec.scenarios.iter().map(|s| s.name.clone()).collect()] {
                 anyhow::ensure!(names.iter().collect::<std::collections::HashSet<_>>().len() == names.len(), "the specification repeats a name: {names:?}");
@@ -521,6 +529,8 @@ impl Grid {
         let state_path = dir.join("state.json");
         let (coins, offsets) = if state_path.is_file() {
             let checkpoint: Checkpoint = serde_json::from_str(&std::fs::read_to_string(&state_path)?).context("state.json")?;
+            anyhow::ensure!(checkpoint.coins.iter().flat_map(|c| &c.accounts).all(|a| a.cfg.drawdown_fraction == spec.drawdown_fraction),
+                            "checkpoint drawdown stop differs from spec.json");
             (checkpoint.coins.into_iter().map(CoinRun::resume).collect(), checkpoint.journal)
         } else {
             let start = crate::time::parse_day(&spec.start)?;

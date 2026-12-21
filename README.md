@@ -63,9 +63,19 @@ it finds no quote worth its fee. The best line in both policies is PUMP with `rh
 +3.1 USDC flat/long (2.6 trips a day) and +1.2 USDC two-sided (3.5 trips a day), both
 inconclusive.
 
-**Forward test.** The grid was created on 2026-12-06. Only days after that count toward a
-verdict, and none can be reached before 2026-12-21. Abstaining and losing are legitimate
-outcomes, and the grid is built to report them, not to tune them away.
+**Two-sided drawdown comparison (2026-10-03 through 2026-12-12).** The original grid
+above used a fixed 10 USDC stop. Replaying the same 71 days under both rules gave these
+totals across the 66 accounts in the pessimistic Windows scenario.
+
+| Stop from peak equity | Accounts stopped | Round trips | Net USDC |
+|---|---:|---:|---:|
+| 10 USDC | 24 | 10,274 | −324.48 |
+| 30% | 0 | 41,076 | −1,707.32 |
+
+All 24 accounts that reached the old stop lost more when allowed to continue. The other
+42 had identical results. The new grid was created on December 12, so its forward test
+starts on December 13. The earliest possible candidate verdict is December 27, after
+14 complete observed days.
 
 ## How it works
 
@@ -164,9 +174,12 @@ the Python replay, extended for the dry run.
   - tick size (5 significant figures, at most `6 − szDecimals` decimals) and lot size;
   - the 10-USDC minimum, except for full reduce-only closes;
   - post-only (ALO) rejection of an order that would cross.
-- **Protective exits.** Every account closes a round trip that has lost 1 % of its entry
-  notional and holds a position at most 30 minutes. After losing 10 USDC from its peak it
-  stops for good.
+- **Protective exits.** A 1% loss of entry notional or 30 minutes in a position triggers
+  an exit. Each two-sided account starts with 1,000 USDC of simulated equity and trades
+  up to 50 USDC per position. Equity includes the cost of closing at the received book.
+  At 30% drawdown from its highest equity, the account exits and stops permanently.
+  A peak of 1,200 USDC gives a stop at 840 USDC. The flat/long reference and older grids
+  keep the fixed 10 USDC drawdown stop.
 - **Funding** is charged at each hour at the asset context's rate on the oracle price.
 - **Data holes are not free money.** A book older than 2 s is stale. Exposure during a
   capture gap forces an exit and marks the round trip *unobservable*. So does a print
@@ -182,7 +195,7 @@ the Python replay, extended for the dry run.
 ## The dry-run grid
 
 One account is one parameter **cell** under one execution **scenario** on one coin, with
-50 USDC. The running grid covers six coins (PUMP, PURR, MNT, AERO, HYPE, PAXG)
+a 50 USDC position cap. The running grid covers six coins (PUMP, PURR, MNT, AERO, HYPE, PAXG)
 × 11 cells × 6 scenarios, or 396 accounts. All cells run the two-sided policy.
 
 **Cells** vary one thing at a time around the reference policy. The reference is
@@ -246,14 +259,14 @@ elsewhere if yours lives elsewhere. Rows are deduplicated on `event_id`, so a la
 
 | Container | Command | Role |
 |---|---|---|
-| `avmm_grid2` | `follow --dir /data/grid2 --shorts …` | the two-sided dry-run grid |
+| `avmm_grid2` | `follow --dir /data/grid2_dd30 --shorts …` | the two-sided dry-run grid |
 | `avmm_screen` | `screen --every-hours 24 …` | daily re-screen of every perp; caches each day's observations and mirrors the grid coins' raw archive hours before the archive's 90-day retention |
 
 ```bash
 docker compose build                 # also runs the unit tests
 docker compose up -d
 docker compose ps                    # healthy / unhealthy
-docker compose exec avmm-grid2 avmm report --dir /data/grid2
+docker compose exec avmm-grid2 avmm report --dir /data/grid2_dd30
 docker compose logs -f avmm-grid2
 ```
 
@@ -277,21 +290,23 @@ docker compose -f compose.research.yml run --rm dev run --release -- \
   follow --dir runtime/grid_try --coins MNT --from 2026-11-01 --until 2026-12-01 --shorts
 ```
 
-A grid's coins, cells, scenarios and start day are frozen in its `spec.json` when it is
-created, and a grid refuses another specification. A second process on the same directory
-is also refused. For a different experiment, copy a `spec.json`, edit it, and start a new
+A grid's coins, cells, scenarios, drawdown rule and start day are frozen in its `spec.json`
+at creation. New `--shorts` grids use `drawdown_fraction: 0.30`. An absent or null field
+keeps the fixed 10 USDC stop. A grid refuses a different specification or a second writer.
+For a different experiment, copy a `spec.json`, edit it, and start a new
 directory with `follow --dir <new> --spec <file>`. From PowerShell, container paths pass
 unchanged; Git Bash rewrites a leading `/`.
 
 ## Outputs and storage
 
 ```
-runtime/grid2/spec.json            cells, scenarios, coins, start day, creation day
-runtime/grid2/state.json           checkpoint: market state and every account
-runtime/grid2/status.json          health
-runtime/grid2/report/index.html    the report (reloads every minute); summary.csv has every account
-runtime/grid2/journal/<table>/<day>.jsonl          the open day, fsynced before each checkpoint
-runtime/grid2/tables/<table>/date=<day>.parquet    closed days
+runtime/grid2_dd30/spec.json         cells, scenarios, coins, drawdown rule, start day, creation day
+runtime/grid2_dd30/state.json        checkpoint: market state and every account
+runtime/grid2_dd30/status.json       health
+runtime/grid2_dd30/report/index.html the report (reloads every minute); summary.csv has every account
+runtime/grid2_dd30/journal/<table>/<day>.jsonl          the open day, fsynced before each checkpoint
+runtime/grid2_dd30/tables/<table>/date=<day>.parquet    closed days
+runtime/grid2/...                  original two-sided grid with the 10 USDC stop, kept for comparison
 runtime/grid/...                   the flat/long grid, run until 2026-12-07; kept as the parity reference
 runtime/screen/latest/             summary.txt, markets.json, errors.json, status.json
 runtime/obs/                       per coin and day: one-second mids and trades
@@ -314,7 +329,7 @@ preserved/events/...               mirrored archive hours of the grid coins, arc
 ```sql
 -- DuckDB
 select coin, cell, scenario, count(*) trips, sum(pnl) usdc
-from 'runtime/grid2/tables/cycles/*.parquet' group by all order by usdc desc;
+from 'runtime/grid2_dd30/tables/cycles/*.parquet' group by all order by usdc desc;
 ```
 
 ## Validation
@@ -385,7 +400,7 @@ Rust 1.92. Main dependencies: arrow/parquet (zstd), rayon, serde, clap, chrono.
     cautious.
   - In `keep_quote`, a change to one quote re-queues both.
 - **Rate limits are not simulated.** Hyperliquid's address limit is 10,000 requests plus
-  one per USDC traded, then one request per 10 s. A 50-USDC account requoting every 15 s
+  one per USDC traded, then one request per 10 s. Requoting 50 USDC every 15 s
   would exhaust the budget within days, but one placement per 15 s stays inside the
   throttled rate. `equity` rows count placements and cancellations.
 - **Visible depth.** A decision needs the visible five levels to hold one position.
